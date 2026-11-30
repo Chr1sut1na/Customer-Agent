@@ -225,7 +225,6 @@ class SetStatusThread(QThread):
 
     def run(self):
         """在后台线程中执行状态更新"""
-        from Channel.pinduoduo.utils.API.Set_up_online import AccountMonitor
         from service.account_service import account_service
 
         try:
@@ -237,7 +236,15 @@ class SetStatusThread(QThread):
             # 获取账户信息用于自动重新登录
             shop_id = self.account_data.get("shop_id")
             user_id = self.account_data.get("user_id")
-            channel_name = self.account_data.get("channel_name", "pinduoduo")
+            channel_name = str(
+                self.account_data.get("channel_name") or "pinduoduo"
+            ).strip().lower()
+
+            # 按渠道选择对应的状态 API，避免抖音账号误走拼多多接口
+            if channel_name == "douyin":
+                from Channel.douyin.utils.API.Set_up_online import AccountMonitor
+            else:
+                from Channel.pinduoduo.utils.API.Set_up_online import AccountMonitor
 
             account_monitor = AccountMonitor(cookies, shop_id=shop_id, user_id=user_id, channel_name=channel_name)
 

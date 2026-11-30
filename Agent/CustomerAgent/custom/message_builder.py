@@ -153,17 +153,25 @@ class MessageBuilder:
             "recipient_nick": recipient_nick,
         }
 
-    def fetch_product_list_text(self, shop_id: Any, user_id: Any) -> str:
+    def fetch_product_list_text(
+        self, shop_id: Any, user_id: Any, channel_type: Any = None
+    ) -> str:
         """同步获取商品列表文本。
 
-        含拼多多 HTTP 调用，应由调用方放在工作线程中执行
+        含渠道 HTTP 调用，应由调用方放在工作线程中执行
         （如 asyncio.to_thread），避免阻塞事件循环。
+
+        channel_type 必须透传：GetShopProductsParams 不走 tool_executor 的
+        受信任注入，缺了它 normalize_channel(None) 会保守回退拼多多，
+        导致抖音店铺被用 PddProductManager 查询（数据库查不到店铺、刷报错）。
         """
         if not shop_id or not user_id:
             return ""
 
         try:
-            params = GetShopProductsParams(shop_id=shop_id, user_id=user_id)
+            params = GetShopProductsParams(
+                channel_type=channel_type, shop_id=shop_id, user_id=user_id
+            )
             product_list_text = get_shop_products(params)
             # 添加说明：仅展示第一页商品
             product_list_text += "\n注：以上仅展示第一页商品，如果用户需要查看更多商品，请调用 get_shop_products 工具获取更多。"

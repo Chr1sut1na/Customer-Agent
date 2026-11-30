@@ -189,7 +189,7 @@ class LifecycleMixin:
           1. pigeon 纯协议（方案B，与拼多多同构）：当 use_pigeon=True 或
              存在该账号的会话凭据快照时使用。WS protobuf 收发，
              会话凭据(token+pigeon_sign)浏览器抓取一次复用。
-          2. 浏览器桥（方案A，兜底）：use_bridge=True 时使用，DOM 收发。
+          2. 浏览器桥（方案A，兜底）：默认启用，DOM 收发；use_bridge=False 可关闭。
         """
         self._stop_event = asyncio.Event()
 
@@ -199,19 +199,19 @@ class LifecycleMixin:
                 shop_id, user_id, username
             ).exists()
         if use_pigeon:
-            # pigeon 优先；浏览器桥仅在调用方显式开启时才作为兼容兜底。
+            # pigeon 优先；失败默认回退浏览器桥（use_bridge=False 可显式关闭）。
             connected = await self._pigeon_connect(shop_id, user_id, username, on_success, on_failure)
             if connected:
                 await self._pigeon_wait(shop_id, user_id, username, on_success, on_failure)
                 return
-            if getattr(self, "use_bridge", False):
+            if getattr(self, "use_bridge", True):
                 self.logger.warning(f"消息通道回退浏览器桥: {shop_id}-{username}")
                 await self._init_bridge(shop_id, user_id, username, on_success, on_failure)
                 return
             raise ConnectionError("飞鸽 pigeon 会话不可用，请重新登录以刷新会话凭据")
 
         # 方案A：浏览器桥模式（默认兜底）。绕过 pigeon 签名/WS protobuf，直接驱动飞鸽网页。
-        if getattr(self, "use_bridge", False):
+        if getattr(self, "use_bridge", True):
             await self._init_bridge(shop_id, user_id, username, on_success, on_failure)
             return
 
@@ -508,6 +508,19 @@ class LifecycleMixin:
                 )
                 self.logger.error(
                     f"会话凭据缺失: {shop_id}-{username}，请重新登录以刷新会话凭据"
+                )
+                return False
+
+            # 发送帧模板缺失时 PigeonTransport 构造会抛 FileNotFoundError，
+            # 被外层兜底 except 吞成无信息量的「连接错误」。这里显式检查，
+            # 给出可定位的日志，并由调用方回退浏览器桥。
+            if not os.path.exists(PIGEON_TEMPLATE_PATH):
+                self.status_manager.update_status(
+                    shop_id, user_id, username, ConnectionState.ERROR, "no_pigeon_template"
+                )
+                self.logger.error(
+                    f"发送帧模板缺失: {PIGEON_TEMPLATE_PATH}，"
+                    f"pigeon 协议不可用，回退浏览器桥: {shop_id}-{username}"
                 )
                 return False
 

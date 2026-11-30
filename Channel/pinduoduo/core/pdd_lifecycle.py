@@ -157,6 +157,15 @@ class LifecycleMixin:
 
             access_token = await asyncio.to_thread(_get_access_token)
 
+            if not access_token:
+                # getToken 失败（常见原因：店铺未上传商品导致聊天功能未开通，或 cookie 失效）
+                self.logger.error(f"获取access_token失败，无法建立WebSocket连接: {shop_id}-{username}")
+                self.status_manager.update_status(
+                    shop_id, user_id, username, ConnectionState.ERROR, "Token获取失败"
+                )
+                on_failure("获取access_token失败：请确认店铺已上传商品并开通聊天功能，或在「账号管理」重新登录后重试")
+                return
+
             queue_name = make_queue_name(ChannelType.PINDUODUO, shop_id, user_id)
             await self._setup_message_consumer(queue_name, shop_id, user_id)
 

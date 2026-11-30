@@ -56,16 +56,40 @@ class PinduoduoSender(ReplySender):
         return SendMessage(str(shop_id), str(user_id)).move_conversation(recipient_uid, cs_uid)
 
 
+class DouyinSender(ReplySender):
+    """抖音发送器，封装 Channel.douyin 的 SendMessage（Pigeon WS 通道）。"""
+
+    def send_text(self, shop_id, user_id, recipient_uid, text):
+        from Channel.douyin.utils.API.send_message import SendMessage
+        return SendMessage(str(shop_id), str(user_id)).send_text(recipient_uid, text)
+
+    def send_image(self, shop_id, user_id, recipient_uid, image_url):
+        from Channel.douyin.utils.API.send_message import SendMessage
+        return SendMessage(str(shop_id), str(user_id)).send_image(recipient_uid, image_url)
+
+    def send_product_card(self, shop_id, user_id, recipient_uid, goods_id, biz_type=2):
+        from Channel.douyin.utils.API.send_message import SendMessage
+        return SendMessage(str(shop_id), str(user_id))._degraded_not_implemented("send_product_card")
+
+    def get_cs_list(self, shop_id, user_id):
+        return None
+
+    def transfer_to_cs(self, shop_id, user_id, recipient_uid, cs_uid):
+        from Channel.douyin.utils.API.send_message import SendMessage
+        return SendMessage(str(shop_id), str(user_id)).move_conversation(recipient_uid, cs_uid)
+
+
 # 渠道 -> 发送器 注册表
 _SENDERS = {
     ChannelType.PINDUODUO: PinduoduoSender(),
+    ChannelType.DOUYIN: DouyinSender(),
 }
 
 
 def get_sender(channel_type=None) -> Optional[ReplySender]:
     """获取指定渠道的发送器。
 
-    channel_type 为 None 或未注册时，回退到默认渠道（拼多多，当前唯一渠道）。
+    channel_type 为 None 或未注册时，回退到拼多多发送器（历史默认渠道）。
     """
     if channel_type is not None:
         ct = channel_type if isinstance(channel_type, ChannelType) else ChannelType(str(channel_type))

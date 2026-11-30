@@ -62,6 +62,21 @@ def _logger():
         h = logging.StreamHandler()
         h.setFormatter(logging.Formatter("%(asctime)s [FeigeBridge] %(levelname)s %(message)s"))
         lg.addHandler(h)
+        # 同时转发到 Loguru，使桥日志进入 app.log 与 UI「日志管理」页面，
+        # 便于排查「是否读到买家消息」「为何未回复」等问题。
+        try:
+            from utils.logger_loguru import app_logger
+
+            class _LoguruForwarder(logging.Handler):
+                def emit(self, record):
+                    try:
+                        app_logger.log(record.levelno, record.getMessage())
+                    except Exception:
+                        pass
+
+            lg.addHandler(_LoguruForwarder())
+        except ImportError:
+            pass
         lg.setLevel(logging.INFO)
     return lg
 
@@ -76,6 +91,9 @@ JS_LIST_CONVS = """
     if (!t || t.length > 20 || seen.has(t)) continue;
     // 买家名一般不含空格/换行；UI 标题一般含空格或更长
     if (/\\s/.test(t)) continue;
+    // 纯数字 title 是未读角标/页码之类 UI 元素，不是买家会话；
+    // 误判会产生幽灵会话（如 title="1"），回复时又找不到而报错
+    if (/^\\d+$/.test(t)) continue;
     let unread = 0;
     // 统计该列表项内未读角标数字
     const b = el.querySelector('.auxo-badge sup, .auxo-badge');
@@ -112,10 +130,15 @@ JS_READ_CHAT = """
 JS_ACTIVE_TITLE = """
 () => {
   // 1) 左栏活动会话项（data-btm-id 含 current）内的 [title]
+  // 注意：未读角标也是 [title]（如 title="1"）且在 DOM 序中靠前，
+  // 必须按与 JS_LIST_CONVS 相同的规则过滤，否则会得到幽灵会话名。
   const cur = [...document.querySelectorAll('[data-btm-id*="current"]')];
   for (const el of cur) {
-    const t = el.querySelector && el.querySelector('[title]');
-    if (t && t.getAttribute('title')) return t.getAttribute('title').trim();
+    if (!el.querySelectorAll) continue;
+    for (const t of el.querySelectorAll('[title]')) {
+      const v = (t.getAttribute('title') || '').trim();
+      if (v && v.length <= 20 && !/\\s/.test(v) && !/^\\d+$/.test(v)) return v;
+    }
   }
   // 2) 兜底：输入框 placeholder "发送给 X，..."
   const ta = document.querySelector('textarea');
@@ -176,8 +199,9 @@ class FeigeBridge:
         self._ready = threading.Event()
         self._event_q = queue.Queue()
         self._cmd_q = queue.Queue()
-        self._seen = {}          # title -> set(已处理买家消息文本)
+        self._seen = {}          # title -> {文本: 已见出现次数} 去重计数
         self._active_title = None
+        self._pending_prime = False  # 预热因列表未加载被延后时置位
 
     # ---------- 生命周期 ----------
     def start(self, headless=False):
@@ -359,22 +383,68 @@ class FeigeBridge:
                 fut.set_result(False)
 
     # ---------- 接收 ----------
-    def _prime_seen(self, page):
-        """启动预热：把当前可见的买家消息全部标记为已见（不产生事件）。"""
-        convs = page.evaluate(JS_LIST_CONVS)
+    def _prime_seen(self, page, convs=None):
+        """启动预热：把当前可见的买家消息全部标记为已见（不产生事件）。
+
+        去重键为「文本 -> 已见出现次数」：买家重复发送同一文本时，
+        渲染列表里该文本的累计出现次数会超过已见计数，从而被识别为新消息。
+        （纯文本集合会把重复消息永久吞掉。）
+        """
+        # 工作台首屏为异步渲染，刚就绪时列表可能还是空的；
+        # 若不等待就预热，历史消息会在首个轮询周期被当成新消息刷屏回复。
+        convs = list(convs) if convs else []
+        if not convs:
+            for _ in range(15):
+                try:
+                    convs = page.evaluate(JS_LIST_CONVS)
+                except Exception as e:
+                    self.log.debug("预热读会话列表异常: %s", repr(e))
+                if convs:
+                    break
+                time.sleep(1.0)
+        if not convs:
+            # 列表超时仍为空：延后到首个能看到会话的轮询周期再预热
+            self._pending_prime = True
+            self.log.warning("预热暂未发现会话（列表未加载或确无会话），延后到轮询中预热")
+            return
         for c in convs:
-            page.evaluate(JS_CLICK_CONV, c["title"])
-            time.sleep(0.8)
-            msgs = page.evaluate(JS_READ_CHAT)
-            seen = self._seen.setdefault(c["title"], set())
+            try:
+                page.evaluate(JS_CLICK_CONV, c["title"])
+            except Exception as e:
+                self.log.warning("预热点击会话 %s 失败: %s", c["title"], repr(e))
+                continue
+            # 等聊天区渲染稳定再读取：飞鸽历史消息是分批懒加载的，
+            # 首次非空时往往只渲染了尾部几条；若就此标记，几秒后
+            # 列表补全，旧消息会被轮询当成新消息触发回复（刷屏）。
+            msgs = []
+            prev_len = -1
+            for _ in range(6):
+                time.sleep(0.8)
+                try:
+                    msgs = page.evaluate(JS_READ_CHAT) or []
+                except Exception:
+                    msgs = []
+                if msgs and len(msgs) == prev_len:
+                    break
+                prev_len = len(msgs)
+            counts = self._seen.setdefault(c["title"], {})
             for m in msgs:
                 if m["from"] == "buyer":
-                    seen.add(m["text"])
-            self.log.info("预热会话 %s: 已标记 %d 条历史消息", c["title"], len(seen))
+                    counts[m["text"]] = counts.get(m["text"], 0) + 1
+            self.log.info(
+                "预热会话 %s: 已标记 %d 条历史消息",
+                c["title"], sum(counts.values()),
+            )
 
     def _receive_cycle(self, page):
         convs = page.evaluate(JS_LIST_CONVS)
         if not convs:
+            return
+        # 预热被延后过：首次看到会话列表时先补做预热，本周期不产生事件
+        if self._pending_prime:
+            self._pending_prime = False
+            self.log.info("轮询中补做历史消息预热")
+            self._prime_seen(page, convs=convs)
             return
         # 活动会话
         try:
@@ -385,11 +455,21 @@ class FeigeBridge:
         for c in convs:
             if c["unread"] > 0 and c["title"] != self._active_title:
                 self.log.info("切换到有未读的会话: %s", c["title"])
-                page.evaluate(JS_CLICK_CONV, c["title"])
+                try:
+                    clicked = page.evaluate(JS_CLICK_CONV, c["title"])
+                except Exception as e:
+                    self.log.warning("点击会话 %s 异常: %s", c["title"], repr(e))
+                    continue
+                if not clicked:
+                    # 点击失败时聊天区仍是别的会话，按此名字读取会张冠李戴
+                    self.log.warning("点击会话失败，跳过: %s", c["title"])
+                    continue
                 time.sleep(1.0)
                 self._read_and_emit(page, c["title"])
-        # 读当前活动会话
-        if self._active_title:
+        # 读当前活动会话：标题必须能对上可见会话列表，防止
+        # 角标等 UI 元素产生的幽灵标题把聊天区内容错误归属
+        conv_titles = {c["title"] for c in convs if c.get("title")}
+        if self._active_title and self._active_title in conv_titles:
             self._read_and_emit(page, self._active_title)
 
     def _read_and_emit(self, page, title):
@@ -398,18 +478,25 @@ class FeigeBridge:
         except Exception as e:
             self.log.error("读聊天区异常: %s", repr(e))
             return
-        seen = self._seen.setdefault(title, set())
+        counts = self._seen.setdefault(title, {})
+        running = {}
         for m in msgs:
             if m["from"] != "buyer":
                 continue
-            if m["text"] in seen:
+            text = m["text"]
+            running[text] = running.get(text, 0) + 1
+            # 仅当该文本在渲染列表中的累计出现次数超过已见计数时才算新消息，
+            # 支持买家重复发送同一文本（如「在吗」）逐条触发。
+            if running[text] <= counts.get(text, 0):
                 continue
-            seen.add(m["text"])
+            counts[text] = running[text]
             ev = {
                 "kind": "buyer_msg",
                 "session": title,
-                "content": m["text"],
-                "msg_id": "dy_%s_%s" % (title, abs(hash((title, m["text"]))) % 10**10),
+                "content": text,
+                "msg_id": "dy_%s_%s" % (
+                    title, abs(hash((title, text, running[text]))) % 10**10
+                ),
                 "ts": int(time.time()),
             }
             self.log.info("新买家消息 [%s]: %s", title, m["text"])
