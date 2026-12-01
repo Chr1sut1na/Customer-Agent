@@ -4,16 +4,48 @@
 
 提供知识库的CRUD操作和检索功能。
 """
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Union
 from datetime import datetime
+from types import SimpleNamespace
 from sqlalchemy import select, update, case, func, and_, or_
 from sqlalchemy.orm import Session
 import jieba
 from utils.logger_loguru import get_logger
-from database.models import Base, Channel, ProductKnowledge, CustomerServiceKnowledge, Shop
+from database.models import (
+    Base,
+    Channel,
+    CustomerServiceKnowledge,
+    KnowledgeChunk,
+    ProductKnowledge,
+    Shop,
+)
 from database.db_manager import db_manager
 
 logger = get_logger("KnowledgeService")
+
+# 疑问词/口语词不参与关键词匹配：当前是「所有分词同时命中」的 AND 逻辑，
+# 问句里只要出现「怎么样」「这边」这类词，整条知识就会被过滤成 0 条。
+_QUERY_STOPWORDS = frozenset({
+    "怎么", "怎么样", "怎样", "怎么办", "如何", "什么", "什么样", "哪些", "哪个",
+    "多少", "是否", "能不能", "可不可以", "可以", "能否", "有没有", "有无",
+    "咱们", "咱", "我们", "你们", "这边", "那边", "这个", "那个", "这款", "那款",
+    "一下", "请问", "想问", "问下", "咨询", "了解", "麻烦", "谢谢", "你好", "您好",
+    "在吗", "在不在", "我想", "我要", "想要", "帮我", "看看", "告诉", "给我",
+    "就是", "还是", "有些", "有点", "现在", "目前", "暂时",
+})
+
+
+def _extract_query_keywords(query: str) -> List[str]:
+    """抽取 LIKE 匹配关键词：去掉疑问词、口语词后去重，避免 AND 条件被噪声词卡死。"""
+    words: List[str] = []
+    for word in jieba.cut_for_search(query):
+        word = word.strip()
+        if len(word) < 2 or word in _QUERY_STOPWORDS:
+            continue
+        if word not in words:
+            words.append(word)
+    # 整句都是疑问词时退回原句，保持原有「搜不到就是搜不到」的行为
+    return words or [query.strip()]
 
 
 class KnowledgeService:
@@ -30,6 +62,74 @@ class KnowledgeService:
     def get_session(self) -> Session:
         """获取数据库会话"""
         return self.session_factory()
+
+    # ========== 索引联动 ==========
+
+    def _get_index_service(self):
+        """延迟导入，避免未启用向量检索时的额外开销与循环依赖。"""
+        try:
+            from service.index_service import get_index_service
+
+            return get_index_service()
+        except Exception as exc:
+            logger.warning(f"索引服务不可用: {type(exc).__name__}: {exc}")
+            return None
+
+    def _schedule_index(self, key: str, func, *args) -> None:
+        service = self._get_index_service()
+        if service is None:
+            return
+        try:
+            service.submit(key, func, *args)
+        except Exception as exc:
+            logger.warning(f"提交索引任务失败: key={key}, error={exc}")
+
+    def _schedule_service_call(self, key: str, method_name: str, *args) -> None:
+        service = self._get_index_service()
+        if service is None:
+            return
+        func = getattr(service, method_name, None)
+        if func is None:
+            logger.warning(f"索引服务缺少方法: {method_name}")
+            return
+        self._schedule_index(key, func, *args)
+
+    def _drop_chunks(
+        self,
+        shop_id: int,
+        source_type: str,
+        source_ids: Optional[List[int]] = None,
+    ) -> List[str]:
+        """删除 SQLite 中的 chunk 并返回 uid，供向量库同步删除。"""
+        with self.get_session() as session:
+            stmt = select(KnowledgeChunk).where(
+                KnowledgeChunk.shop_id == shop_id,
+                KnowledgeChunk.source_type == source_type,
+            )
+            if source_ids is not None:
+                stmt = stmt.where(KnowledgeChunk.source_id.in_(source_ids))
+            rows = list(session.scalars(stmt))
+            uids = [row.uid for row in rows]
+            for row in rows:
+                session.delete(row)
+            session.commit()
+        return uids
+
+    def _delete_vector_uids(self, shop_id: int, uids: List[str]) -> None:
+        if not uids:
+            return
+        service = self._get_index_service()
+        if service is None:
+            return
+        try:
+            service.submit(
+                f"delete-uids:{shop_id}:{abs(hash(tuple(uids)))}",
+                service.delete_uids,
+                shop_id,
+                uids,
+            )
+        except Exception as exc:
+            logger.warning(f"提交向量删除任务失败: shop_id={shop_id}, error={exc}")
 
     # ========== 产品知识 ==========
 
@@ -136,6 +236,10 @@ class KnowledgeService:
             )
             result = session.scalar(stmt)
             logger.info(f"产品知识保存成功: shop_id={shop_id}, goods_id={goods_id}")
+            if result is not None:
+                self._schedule_service_call(
+                    f"product:{shop_id}:{goods_id}", "index_product", result.id
+                )
             return result
 
     def update_product_extracted_content(
@@ -192,6 +296,12 @@ class KnowledgeService:
                 logger.warning(
                     f"产品提取降级处理完成（已有内容不覆盖）: shop_id={shop_id}, goods_id={goods_id}"
                 )
+            self._schedule_service_call(
+                f"product:{shop_id}:{goods_id}",
+                "index_product_by_goods",
+                shop_id,
+                goods_id,
+            )
             return True
 
     def delete_product(self, product_id: int) -> bool:
@@ -200,10 +310,13 @@ class KnowledgeService:
             product = session.get(ProductKnowledge, product_id)
             if not product:
                 return False
+            shop_id = product.shop_id
             session.delete(product)
             session.commit()
-            logger.info(f"产品知识删除成功: id={product_id}")
-            return True
+        uids = self._drop_chunks(shop_id, "product", [product_id])
+        self._delete_vector_uids(shop_id, uids)
+        logger.info(f"产品知识删除成功: id={product_id}")
+        return True
 
     def clear_products_by_shop(self, shop_id: int) -> int:
         """清空店铺所有产品知识，返回删除数量"""
@@ -212,8 +325,10 @@ class KnowledgeService:
                 ProductKnowledge.shop_id == shop_id
             ).delete()
             session.commit()
-            logger.info(f"清空店铺产品知识: shop_id={shop_id}, deleted={count}")
-            return count
+        uids = self._drop_chunks(shop_id, "product")
+        self._delete_vector_uids(shop_id, uids)
+        logger.info(f"清空店铺产品知识: shop_id={shop_id}, deleted={count}")
+        return count
 
     # ========== 客服知识 ==========
 
@@ -268,6 +383,9 @@ class KnowledgeService:
             session.add(cs)
             session.commit()
             logger.info(f"客服知识添加成功: shop_id={shop_id}, title={title}")
+            self._schedule_service_call(
+                f"cs:{cs.id}", "index_customer_service", cs.id
+            )
             return cs
 
     def update_customer_service(
@@ -293,6 +411,9 @@ class KnowledgeService:
                 cs.enabled = enabled
             session.commit()
             logger.info(f"客服知识更新成功: id={cs_id}")
+            self._schedule_service_call(
+                f"cs:{cs_id}", "index_customer_service", cs_id
+            )
             return cs
 
     def delete_customer_service(self, cs_id: int) -> bool:
@@ -301,10 +422,13 @@ class KnowledgeService:
             cs = session.get(CustomerServiceKnowledge, cs_id)
             if not cs:
                 return False
+            shop_id = cs.shop_id
             session.delete(cs)
             session.commit()
-            logger.info(f"客服知识删除成功: id={cs_id}")
-            return True
+        uids = self._drop_chunks(shop_id, "customer_service", [cs_id])
+        self._delete_vector_uids(shop_id, uids)
+        logger.info(f"客服知识删除成功: id={cs_id}")
+        return True
 
     def batch_import_customer_service(
         self,
@@ -357,6 +481,8 @@ class KnowledgeService:
 
             session.commit()
         logger.info(f"批量导入客服知识: shop_id={shop_id}, success={success}, skipped={skipped}")
+        if success:
+            self._schedule_service_call(f"rebuild:{shop_id}", "rebuild_shop", shop_id)
         return success, skipped
 
     def filter_customer_service_by_tag(self, shop_id: int, tag: str) -> List[CustomerServiceKnowledge]:
@@ -389,7 +515,7 @@ class KnowledgeService:
 
     def _resolve_shop_id(
         self,
-        shop_id: int,
+        shop_id: Union[int, str],
         channel_name: Optional[str] = None,
     ) -> Optional[int]:
         """
@@ -417,7 +543,7 @@ class KnowledgeService:
 
     def search_knowledge(
         self,
-        shop_id: int,
+        shop_id: Union[int, str],
         query: Optional[str] = None,
         goods_id: Optional[int] = None,
         limit: int = 10,
@@ -437,11 +563,13 @@ class KnowledgeService:
             {
                 "product_knowledge": [...],
                 "customer_service_knowledge": [...],
+                "document_knowledge": [...],
             }
         """
         result = {
             "product_knowledge": [],
             "customer_service_knowledge": [],
+            "document_knowledge": [],
         }
 
         # 将店铺原始ID转换为数据库中的Shop.id
@@ -449,54 +577,19 @@ class KnowledgeService:
         if db_shop_id is None:
             return result
 
-        with self.get_session() as session:
-            # 如果指定了 goods_id，精确查询产品知识
-            if goods_id is not None:
-                product = self.get_product_by_goods_id(db_shop_id, goods_id)
-                if product:
-                    result["product_knowledge"] = [product]
-            # 如果有关键词查询
-            elif query and query.strip():
-                # 分词
-                words = jieba.cut_for_search(query.strip())
-                product_conditions = [ProductKnowledge.shop_id == db_shop_id]
-                cs_conditions = [
-                    CustomerServiceKnowledge.shop_id == db_shop_id,
-                    CustomerServiceKnowledge.enabled == True,
-                ]
+        # 精确商品查询保持原逻辑，不触发 embedding
+        if goods_id is not None:
+            product = self.get_product_by_goods_id(db_shop_id, goods_id)
+            if product:
+                result["product_knowledge"] = [product]
+            return result
 
-                # 对每个关键词添加 LIKE 条件
-                for word in words:
-                    if len(word.strip()) >= 2:  # 太短的词忽略
-                        product_conditions.append(
-                            or_(
-                                ProductKnowledge.goods_name.contains(word),
-                                ProductKnowledge.extracted_content.contains(word),
-                            )
-                        )
-                        cs_conditions.append(
-                            or_(
-                                CustomerServiceKnowledge.title.contains(word),
-                                CustomerServiceKnowledge.content.contains(word),
-                            )
-                        )
-
-                # 查询产品知识
-                stmt_p = select(ProductKnowledge).where(and_(*product_conditions))\
-                    .order_by(ProductKnowledge.created_at.desc())\
-                    .limit(limit)
-                result["product_knowledge"] = list(session.scalars(stmt_p))
-
-                # 查询客服知识
-                stmt_cs = select(CustomerServiceKnowledge).where(and_(*cs_conditions))\
-                    .order_by(CustomerServiceKnowledge.created_at.desc())\
-                    .limit(limit)
-                result["customer_service_knowledge"] = list(session.scalars(stmt_cs))
-            else:
-                # 没有关键词，返回最新的产品知识和客服知识
-                stmt_p = select(ProductKnowledge).where(ProductKnowledge.shop_id == db_shop_id)\
-                    .order_by(ProductKnowledge.created_at.desc())\
-                    .limit(limit)
+        # 没有关键词时返回最新知识，行为与改造前一致
+        if not (query and query.strip()):
+            with self.get_session() as session:
+                stmt_p = select(ProductKnowledge).where(
+                    ProductKnowledge.shop_id == db_shop_id
+                ).order_by(ProductKnowledge.created_at.desc()).limit(limit)
                 result["product_knowledge"] = list(session.scalars(stmt_p))
 
                 stmt_cs = select(CustomerServiceKnowledge).where(
@@ -504,11 +597,152 @@ class KnowledgeService:
                         CustomerServiceKnowledge.shop_id == db_shop_id,
                         CustomerServiceKnowledge.enabled == True,
                     )
-                ).order_by(CustomerServiceKnowledge.created_at.desc())\
-                    .limit(limit)
+                ).order_by(CustomerServiceKnowledge.created_at.desc()).limit(limit)
                 result["customer_service_knowledge"] = list(session.scalars(stmt_cs))
+            return result
 
-        return result
+        keyword_products, keyword_cs = self._keyword_search(
+            db_shop_id, query.strip(), limit
+        )
+        vector_hits = self._vector_search(db_shop_id, query.strip(), limit)
+        return self._fuse_results(
+            db_shop_id,
+            keyword_products,
+            keyword_cs,
+            vector_hits,
+            limit,
+        )
+
+    def _keyword_search(
+        self,
+        db_shop_id: int,
+        query: str,
+        limit: int,
+    ) -> tuple[List[ProductKnowledge], List[CustomerServiceKnowledge]]:
+        """保留原有 jieba + LIKE 召回，作为精确匹配腿与降级路径。"""
+        words = _extract_query_keywords(query)
+        product_conditions = [ProductKnowledge.shop_id == db_shop_id]
+        cs_conditions = [
+            CustomerServiceKnowledge.shop_id == db_shop_id,
+            CustomerServiceKnowledge.enabled == True,
+        ]
+
+        for word in words:
+            product_conditions.append(
+                or_(
+                    ProductKnowledge.goods_name.contains(word),
+                    ProductKnowledge.extracted_content.contains(word),
+                )
+            )
+            cs_conditions.append(
+                or_(
+                    CustomerServiceKnowledge.title.contains(word),
+                    CustomerServiceKnowledge.content.contains(word),
+                )
+            )
+
+        with self.get_session() as session:
+            stmt_p = select(ProductKnowledge).where(and_(*product_conditions))\
+                .order_by(ProductKnowledge.created_at.desc())\
+                .limit(limit)
+            products = list(session.scalars(stmt_p))
+
+            stmt_cs = select(CustomerServiceKnowledge).where(and_(*cs_conditions))\
+                .order_by(CustomerServiceKnowledge.created_at.desc())\
+                .limit(limit)
+            services = list(session.scalars(stmt_cs))
+        return products, services
+
+    def _vector_search(
+        self,
+        db_shop_id: int,
+        query: str,
+        limit: int,
+    ) -> List[Dict[str, Any]]:
+        """向量召回；未启用或失败时返回空列表，由关键词腿兜底。"""
+        service = self._get_index_service()
+        if service is None:
+            return []
+        try:
+            return service.search(db_shop_id, query, top_k=max(int(limit), 5))
+        except Exception as exc:
+            logger.warning(
+                f"向量检索失败，降级关键词检索: {type(exc).__name__}: {exc}"
+            )
+            return []
+
+    def _fuse_results(
+        self,
+        db_shop_id: int,
+        keyword_products: List[ProductKnowledge],
+        keyword_cs: List[CustomerServiceKnowledge],
+        vector_hits: List[Dict[str, Any]],
+        limit: int,
+    ) -> Dict[str, Any]:
+        """用 RRF 融合向量与关键词两路结果，按实体去重。"""
+        vector_products: List[ProductKnowledge] = []
+        vector_cs: List[CustomerServiceKnowledge] = []
+        documents: List[SimpleNamespace] = []
+
+        if vector_hits:
+            product_ids: List[int] = []
+            cs_ids: List[int] = []
+            for hit in vector_hits:
+                if hit.get("source_type") == "product" and hit.get("source_id") not in product_ids:
+                    product_ids.append(hit["source_id"])
+                elif hit.get("source_type") == "customer_service" and hit.get("source_id") not in cs_ids:
+                    cs_ids.append(hit["source_id"])
+                elif hit.get("source_type") == "document":
+                    documents.append(
+                        SimpleNamespace(
+                            title="文档片段",
+                            content=hit.get("text", ""),
+                            source_id=hit.get("source_id"),
+                        )
+                    )
+
+            with self.get_session() as session:
+                if product_ids:
+                    rows = list(
+                        session.scalars(
+                            select(ProductKnowledge).where(
+                                ProductKnowledge.shop_id == db_shop_id,
+                                ProductKnowledge.id.in_(product_ids),
+                            )
+                        )
+                    )
+                    order = {item_id: index for index, item_id in enumerate(product_ids)}
+                    vector_products = sorted(rows, key=lambda item: order.get(item.id, 10**9))
+                if cs_ids:
+                    rows = list(
+                        session.scalars(
+                            select(CustomerServiceKnowledge).where(
+                                CustomerServiceKnowledge.shop_id == db_shop_id,
+                                CustomerServiceKnowledge.enabled == True,
+                                CustomerServiceKnowledge.id.in_(cs_ids),
+                            )
+                        )
+                    )
+                    order = {item_id: index for index, item_id in enumerate(cs_ids)}
+                    vector_cs = sorted(rows, key=lambda item: order.get(item.id, 10**9))
+
+        def _rrf(vector_items, keyword_items):
+            scores: Dict[int, float] = {}
+            objects: Dict[int, Any] = {}
+            for rank, item in enumerate(vector_items):
+                scores[item.id] = scores.get(item.id, 0.0) + 1.0 / (60 + rank + 1)
+                objects[item.id] = item
+            for rank, item in enumerate(keyword_items):
+                scores[item.id] = scores.get(item.id, 0.0) + 1.0 / (60 + rank + 1)
+                objects.setdefault(item.id, item)
+            ordered = sorted(scores, key=lambda item_id: scores[item_id], reverse=True)
+            return [objects[item_id] for item_id in ordered][:limit]
+
+        return {
+            "product_knowledge": _rrf(vector_products, keyword_products),
+            "customer_service_knowledge": _rrf(vector_cs, keyword_cs),
+            "document_knowledge": documents[:limit],
+        }
 
     def format_search_result(
         self,
@@ -560,6 +794,15 @@ class KnowledgeService:
                 content = _clean_untrusted(cs.content, 300)
                 info.append(f"  {content}")
                 output_parts.append("\n".join(info))
+                output_parts.append("")
+
+        document_list = result.get("document_knowledge", [])
+        if document_list:
+            output_parts.append("【文档知识】")
+            for i, item in enumerate(document_list, 1):
+                title = _clean_untrusted(getattr(item, "title", "文档片段"), 100)
+                content = _clean_untrusted(getattr(item, "content", ""), 400)
+                output_parts.append(f"{i}. {title}\n  {content}")
                 output_parts.append("")
 
         if not output_parts:

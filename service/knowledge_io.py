@@ -3,14 +3,23 @@
 从 UI 里抽出来单独成模块，原因有两个：一是解析逻辑要能单测，
 二是导出与导入必须共用同一套列定义，否则「导出改完再导回去」会对不上。
 
-不依赖 PyQt，也不直接写数据库：解析只负责把表格变成行数据，
+不依赖 PyQt，也不直接写数据库：解析只负责把文件变成行数据，
 入库仍交给 KnowledgeService.batch_import_customer_service。
+
+支持两类来源，统一由 parse_upload 分派：
+1. 表格类（xlsx / xls / csv / tsv）：按表头映射标题、内容、标签、启用。
+2. 文档类（md / txt / docx / pdf）：按标题层级或段落切成语义条目，
+   超长正文按 400 字再切，保证一条知识就是一个可检索的 chunk。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
+import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from service.chunker import normalize_text, split_text
 
 # 标准列：导出与模板都用这一套，导入优先按这些名字识别。
 COLUMN_TITLE = "标题"
@@ -74,6 +83,10 @@ class ParseResult:
     skipped: List[Tuple[int, str]] = field(default_factory=list)
     layout: str = "standard"
     header_recognized: bool = True
+    # 来源格式，用于导入结果里说明「哪个文件按什么方式解析」。
+    source_type: str = "table"
+    # 标题缺失时用正文首句生成的数量，提示用户核对。
+    auto_title_count: int = 0
 
     @property
     def skipped_count(self) -> int:
@@ -205,6 +218,263 @@ def parse_workbook(filepath: str) -> ParseResult:
     return parse_rows(list(frame.columns), frame.itertuples(index=False, name=None))
 
 
+# ---------------- 多格式导入 ----------------
+
+# UI 的文件选择框直接消费这份清单，避免两处后缀不同步。
+UPLOAD_EXTENSIONS: Tuple[str, ...] = (
+    ".xlsx", ".xls", ".csv", ".tsv", ".md", ".txt", ".docx", ".pdf",
+)
+
+_ENCODINGS: Tuple[str, ...] = ("utf-8-sig", "utf-8", "gbk", "gb18030")
+
+# 客服知识一条就是一个检索 chunk，超长必须先切：
+# 既不超出 embedding 输入长度，也让召回粒度保持在一句话术级别。
+MAX_ROW_CHARS = 400
+OVERLAP_CHARS = 60
+MAX_TITLE_CHARS = 60
+_AUTO_TITLE_CHARS = 30
+
+
+def parse_upload(filepath: str) -> ParseResult:
+    """按扩展名分派到对应解析器，统一产出入库行数据。"""
+    ext = Path(filepath).suffix.lower()
+    if ext in {".xlsx", ".xls"}:
+        return parse_workbook(filepath)
+    if ext in {".csv", ".tsv"}:
+        return parse_delimited(filepath)
+    if ext == ".docx":
+        return parse_docx(filepath)
+    if ext == ".txt":
+        return parse_text(filepath)
+    if ext in {".md", ".pdf"}:
+        return parse_document(filepath)
+    raise ValueError(f"不支持的文件格式: {ext or '无扩展名'}")
+
+
+def parse_delimited(filepath: str) -> ParseResult:
+    """读取 csv / tsv：编码逐个尝试，列映射与 Excel 完全一致。"""
+    import pandas as pd
+
+    separator = "\t" if Path(filepath).suffix.lower() == ".tsv" else ","
+    frame = None
+    last_error: Optional[Exception] = None
+    for encoding in _ENCODINGS:
+        try:
+            frame = pd.read_csv(
+                filepath, header=0, dtype=str, sep=separator, encoding=encoding
+            )
+            break
+        except (UnicodeDecodeError, LookupError) as exc:
+            last_error = exc
+    if frame is None:
+        raise ValueError(f"CSV 编码无法识别: {Path(filepath).name}") from last_error
+
+    frame = frame.where(pd.notna(frame), None)
+    return parse_rows(list(frame.columns), frame.itertuples(index=False, name=None))
+
+
+def parse_document(filepath: str) -> ParseResult:
+    """md / pdf：复用文档加载器，按标题层级或页段落切条。"""
+    from service.document_loader import load_file
+
+    loaded = load_file(filepath)
+    return rows_from_sections(loaded.sections, source_type=loaded.file_type)
+
+
+def parse_docx(filepath: str) -> ParseResult:
+    """docx：正文按标题层级切条，表格优先按「标题 / 内容」表头解析。"""
+    from docx import Document
+    from service.document_loader import load_file
+
+    loaded = load_file(filepath)
+    # 表格在这里单独处理，避免加载器把整张表压成一段「表格N」正文。
+    body_sections = [
+        section
+        for section in loaded.sections
+        if not _last_heading(section.heading_path).startswith("表格")
+    ]
+    result = rows_from_sections(body_sections, source_type="docx")
+    result.rows.extend(_docx_table_rows(Document(filepath)))
+    return result
+
+
+def parse_text(filepath: str) -> ParseResult:
+    """txt：按空行分段，段内识别「标题：内容」或首行标题。"""
+    text = normalize_text(_read_text_file(filepath))
+    result = ParseResult(source_type="text", layout="document")
+    if not text:
+        return result
+
+    blocks = [block for block in re.split(r"\n\s*\n", text) if block.strip()]
+    for position, block in enumerate(blocks, start=1):
+        title, body, matched = _guess_title(block)
+        if not body.strip():
+            result.skipped.append((position, "段落没有正文"))
+            continue
+        if not matched:
+            result.auto_title_count += 1
+        _append_rows(result, title, body, None)
+    return result
+
+
+def rows_from_sections(
+    sections: Sequence[Any], source_type: str = "document"
+) -> ParseResult:
+    """把文档段落转成客服知识行：标题取层级末级，缺失时自动生成。"""
+    result = ParseResult(source_type=source_type, layout="document")
+    for position, (heading_path, text) in enumerate(
+        _merge_sections(sections), start=1
+    ):
+        body = normalize_text(text)
+        if not body:
+            continue
+
+        heading = _last_heading(heading_path)
+        parts = [part.strip() for part in heading_path.split(">") if part.strip()]
+        tags = ",".join(parts[:-1]) or None
+
+        if heading:
+            lines = body.splitlines()
+            if lines and lines[0].strip() == heading:
+                body = normalize_text("\n".join(lines[1:]))
+            if not body:
+                result.skipped.append((position, "标题下没有正文"))
+                continue
+            _append_rows(result, heading, body, tags)
+            continue
+
+        title, body, matched = _guess_title(body)
+        if not body.strip():
+            result.skipped.append((position, "段落没有正文"))
+            continue
+        if not matched:
+            result.auto_title_count += 1
+        _append_rows(result, title, body, tags)
+    return result
+
+
+def _merge_sections(sections: Sequence[Any]) -> List[Tuple[str, str]]:
+    """相邻同标题（或同页）段落先合并，避免拆出一堆同标题碎片。"""
+    merged: List[Tuple[Tuple[Any, Any], List[str]]] = []
+    for section in sections:
+        text = normalize_text(getattr(section, "text", "") or "")
+        if not text:
+            continue
+        key = (
+            getattr(section, "heading_path", "") or "",
+            getattr(section, "page", None),
+        )
+        if merged and merged[-1][0] == key:
+            merged[-1][1].append(text)
+        else:
+            merged.append((key, [text]))
+    return [(key[0], "\n".join(texts)) for key, texts in merged]
+
+
+def _last_heading(heading_path: str) -> str:
+    parts = [part.strip() for part in (heading_path or "").split(">") if part.strip()]
+    return parts[-1] if parts else ""
+
+
+def _guess_title(body: str) -> Tuple[str, str, bool]:
+    """推断标题并返回 (标题, 正文, 是否为原文自带标题)。
+
+    单行「标题：内容」取冒号前；多行取首行当标题；都不像才自动生成。
+    """
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if not lines:
+        return "", body, False
+
+    if len(lines) == 1:
+        match = re.match(r"^([^：:]{1,30})[：:]\s*(.+)$", lines[0])
+        if match:
+            return match.group(1).strip(), match.group(2).strip(), True
+        return _auto_title(body), body, False
+
+    first = lines[0]
+    if len(first) <= 40:
+        return first, "\n".join(lines[1:]), True
+    return _auto_title(body), body, False
+
+
+def _auto_title(body: str) -> str:
+    first = body.splitlines()[0].strip() if body else ""
+    sentence = re.split(r"[。！？!?；;]", first, maxsplit=1)[0].strip() or first
+    sentence = " ".join(sentence.split())
+    if not sentence:
+        return "未命名"
+    return sentence[:_AUTO_TITLE_CHARS] + ("…" if len(sentence) > _AUTO_TITLE_CHARS else "")
+
+
+def _shorten_title(title: str) -> str:
+    text = " ".join((title or "").split())
+    return text[:MAX_TITLE_CHARS] + ("…" if len(text) > MAX_TITLE_CHARS else "")
+
+
+def _append_rows(
+    result: ParseResult, title: str, body: str, tags: Optional[str]
+) -> None:
+    """按 400 字切条；超长时标题带 (1/N) 后缀，便于人工定位。"""
+    pieces = (
+        [body]
+        if len(body) <= MAX_ROW_CHARS
+        else split_text(body, max_chars=MAX_ROW_CHARS, overlap=OVERLAP_CHARS)
+    )
+    base = _shorten_title(title)
+    for index, piece in enumerate(pieces, start=1):
+        suffix = "" if len(pieces) == 1 else f"({index}/{len(pieces)})"
+        result.rows.append(
+            {
+                "title": f"{base}{suffix}",
+                "content": normalize_text(piece),
+                "tags": tags,
+                "enabled": True,
+            }
+        )
+
+
+def _docx_table_rows(document: Any) -> List[Dict[str, Any]]:
+    """表格解析：有「标题 / 内容」表头就按列映射，否则每行首格当标题。"""
+    rows: List[Dict[str, Any]] = []
+    for table in document.tables:
+        grid = [
+            [normalize_text(cell.text) for cell in row.cells] for row in table.rows
+        ]
+        grid = [cells for cells in grid if any(cells)]
+        if len(grid) < 2:
+            continue
+
+        parsed = parse_rows(grid[0], grid[1:])
+        if parsed.header_recognized and parsed.rows:
+            rows.extend(parsed.rows)
+            continue
+
+        # 没有可识别的表头时，整张表都当数据，首格作标题。
+        for cells in grid:
+            values = [cell for cell in cells if cell]
+            if len(values) < 2:
+                continue
+            rows.append(
+                {
+                    "title": _shorten_title(values[0]),
+                    "content": "；".join(values[1:]),
+                    "tags": None,
+                    "enabled": True,
+                }
+            )
+    return rows
+
+
+def _read_text_file(filepath: str) -> str:
+    last_error: Optional[Exception] = None
+    for encoding in _ENCODINGS:
+        try:
+            return Path(filepath).read_text(encoding=encoding)
+        except (UnicodeDecodeError, LookupError) as exc:
+            last_error = exc
+    raise ValueError(f"无法识别文件编码: {Path(filepath).name}") from last_error
+
+
 def _write_text(worksheet, row: int, column: int, text: str):
     """写纯文本单元格，避免内容被 Excel 当成公式执行。"""
     cell = worksheet.cell(row=row, column=column, value=text)
@@ -314,10 +584,17 @@ __all__ = [
     "COLUMN_TAGS",
     "COLUMN_TITLE",
     "STANDARD_HEADERS",
+    "UPLOAD_EXTENSIONS",
     "ParseResult",
     "export_workbook",
+    "parse_delimited",
+    "parse_docx",
+    "parse_document",
     "parse_enabled",
     "parse_rows",
+    "parse_text",
+    "parse_upload",
     "parse_workbook",
+    "rows_from_sections",
     "write_template",
 ]

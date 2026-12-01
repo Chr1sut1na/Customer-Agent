@@ -84,8 +84,25 @@ def _logger():
 # ---------------- 注入页面的 JS ----------------
 JS_LIST_CONVS = """
 () => {
+  const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
   const out = [];
   const seen = new Set();
+  // 优先按新版会话项容器解析：裸 div[title] 会把校验提示/下拉框误当成会话
+  // （曾出现幽灵会话「手机号码不能为空」），qa-conversation-chat-item 才是会话项。
+  for (const el of document.querySelectorAll('[data-qa-id="qa-conversation-chat-item"]')) {
+    const tEl = el.querySelector('[title]');
+    const t = tEl ? norm(tEl.getAttribute('title')) : '';
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    let unread = 0;
+    for (const b of el.querySelectorAll('.auxo-badge')) {
+      const m = norm(b.textContent).match(/\\d+/);
+      if (m) unread = Math.max(unread, parseInt(m[0], 10));
+    }
+    out.push({title: t, unread: unread, preview: norm(el.textContent).slice(0, 60)});
+  }
+  if (out.length) return out;
+  // 回退：旧结构 div[title]
   for (const el of document.querySelectorAll('div[title]')) {
     const t = (el.getAttribute('title') || '').trim();
     if (!t || t.length > 20 || seen.has(t)) continue;
@@ -152,6 +169,11 @@ JS_ACTIVE_TITLE = """
 
 JS_CLICK_CONV = """
 (name) => {
+  // 优先点击新版会话项容器（点击内层 title 节点不一定能触发选中）
+  for (const item of document.querySelectorAll('[data-qa-id="qa-conversation-chat-item"]')) {
+    const t = item.querySelector('[title]');
+    if (t && (t.getAttribute('title') || '').trim() === name) { item.click(); return true; }
+  }
   const el = [...document.querySelectorAll('div[title]')].find(e => e.getAttribute('title') === name);
   if (el) { el.click(); return true; }
   return false;
@@ -171,8 +193,16 @@ JS_PAGE_STATE = """
   const url = location.href;
   const title = document.title || '';
   const bodyText = (document.body ? document.body.innerText : '').slice(0, 300);
-  const hasLoginHint = /扫码|登录|二维码|验证|短信|手机号/.test(bodyText);
-  return {url: url, title: title, hasInput: !!ta, hasLoginHint: hasLoginHint, body: bodyText};
+  // 注意：不能用宽泛的「登录/短信/手机号」匹配——工作台公告里出现
+  // 「工单短信下线」等字样会把已登录页面误判为登录页，导致桥永不就绪
+  const hasLoginHint = /扫码登录|请登录|手机号登录|登录后查看|二维码登录/.test(bodyText)
+    || /\\/login/i.test(url);
+  const hasConvItem = !!document.querySelector('[data-qa-id="qa-conversation-chat-item"]');
+  return {
+    url: url, title: title, hasInput: !!ta, hasConvItem: hasConvItem,
+    placeholder: ta ? (ta.placeholder || '') : '',
+    hasLoginHint: hasLoginHint, body: bodyText
+  };
 }
 """
 
@@ -199,9 +229,13 @@ class FeigeBridge:
         self._ready = threading.Event()
         self._event_q = queue.Queue()
         self._cmd_q = queue.Queue()
-        self._seen = {}          # title -> {文本: 已见出现次数} 去重计数
+        self._seen = {}          # title -> [(from, text)] 最近一次渲染快照（按顺序）
         self._active_title = None
         self._pending_prime = False  # 预热因列表未加载被延后时置位
+        self._cycles = 0             # 轮询周期计数（心跳日志用）
+        self._empty_cycles = 0       # 连续「找不到工作台 UI」的周期数（自愈用）
+        self._last_recover_ts = 0.0  # 上次自愈时间，避免频繁重开页面
+        self._last_stats = {}        # 最近一次轮询概况（心跳日志用）
 
     # ---------- 生命周期 ----------
     def start(self, headless=False):
@@ -258,7 +292,19 @@ class FeigeBridge:
                     args=["--disable-blink-features=AutomationControlled", "--disable-notifications"],
                 )
                 self._ctx = ctx
-                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                pages = list(ctx.pages)
+                page = None
+                # 持久 profile 会恢复上次的多个标签页，优先复用已在工作台的标签，
+                # 避免把无关标签页当成收发页面
+                for pg in pages:
+                    try:
+                        if "workspace" in (pg.url or ""):
+                            page = pg
+                            break
+                    except Exception:
+                        continue
+                if page is None:
+                    page = pages[0] if pages else ctx.new_page()
                 self._page = page
                 try:
                     page.goto(WORKSPACE_URL, wait_until="domcontentloaded", timeout=60000)
@@ -290,15 +336,15 @@ class FeigeBridge:
                 return False
             try:
                 st = page.evaluate(JS_PAGE_STATE)
-                if st:
-                    url = st.get("url", "") or ""
-                    title = st.get("title", "") or ""
-                    # 进入工作台且非登录页（有无打开的具体会话都视为就绪）
-                    if "workspace" in url and not st.get("hasLoginHint"):
-                        if "飞鸽" in title or st.get("hasInput"):
-                            return True
             except Exception:
-                pass
+                st = None
+            if st:
+                url = st.get("url", "") or ""
+                # 必须真的看到会话项或「发送给 X」输入框，才算工作台就绪；
+                # 仅凭 URL + 任意 textarea 会把中间的加载页/跳转页误判为就绪
+                if "workspace" in url and not st.get("hasLoginHint"):
+                    if st.get("hasConvItem") or "发送给" in (st.get("placeholder") or ""):
+                        return True
             time.sleep(2)
         return False
 
@@ -311,7 +357,41 @@ class FeigeBridge:
                 self._receive_cycle(page)
             except Exception as e:
                 self.log.error("receive_cycle 异常: %s", repr(e))
+            # 3. 心跳日志：没有日志的「静默失效」最难排查，定期输出轮询概况
+            self._cycles += 1
+            if self._cycles % 30 == 0:
+                st = self._last_stats or {}
+                self.log.info(
+                    "桥心跳: 会话数=%s 活动会话=%s 买家气泡=%s 空转周期=%s url=%s",
+                    st.get("convs"), st.get("active"), st.get("buyer_msgs"),
+                    self._empty_cycles, (st.get("url") or "")[:60],
+                )
             time.sleep(2.0)
+
+    def _maybe_recover(self, page):
+        """页面已不在飞鸽聊天 UI 时自愈：重新打开工作台并重新预热。"""
+        now = time.time()
+        if self._empty_cycles < 5 or now - self._last_recover_ts < 60:
+            return
+        self._last_recover_ts = now
+        self.log.warning(
+            "连续 %d 个周期未检测到飞鸽会话 UI，尝试重新打开工作台", self._empty_cycles
+        )
+        try:
+            page.goto(WORKSPACE_URL, wait_until="domcontentloaded", timeout=60000)
+        except Exception as e:
+            self.log.warning("重新打开工作台失败: %s", repr(e))
+            self._empty_cycles = 0
+            return
+        if self._wait_ready(page, timeout=45):
+            self.log.info("飞鸽工作台已重新就绪，重新预热历史消息（自愈期间到达的消息可能被跳过）")
+            try:
+                self._prime_seen(page)
+            except Exception as e:
+                self.log.warning("自愈后预热失败: %s", repr(e))
+        else:
+            self.log.error("重新打开后仍未就绪，请检查飞鸽窗口是否停留在登录页")
+        self._empty_cycles = 0
 
     def scan_convs(self, timeout=30):
         """扫描会话列表（在工作线程内执行）。返回 [{title, unread, preview}]。"""
@@ -386,9 +466,9 @@ class FeigeBridge:
     def _prime_seen(self, page, convs=None):
         """启动预热：把当前可见的买家消息全部标记为已见（不产生事件）。
 
-        去重键为「文本 -> 已见出现次数」：买家重复发送同一文本时，
-        渲染列表里该文本的累计出现次数会超过已见计数，从而被识别为新消息。
-        （纯文本集合会把重复消息永久吞掉。）
+        去重改为保存「渲染快照 + 序列重叠比对」，不再用文本出现次数：
+        飞鸽聊天区是虚拟列表，新消息进入、旧消息滚出时同名文本的计数不变，
+        按计数去重会把买家连发的重复消息（如两条「你好」）吞掉。
         """
         # 工作台首屏为异步渲染，刚就绪时列表可能还是空的；
         # 若不等待就预热，历史消息会在首个轮询周期被当成新消息刷屏回复。
@@ -427,18 +507,37 @@ class FeigeBridge:
                 if msgs and len(msgs) == prev_len:
                     break
                 prev_len = len(msgs)
-            counts = self._seen.setdefault(c["title"], {})
+            counts = self._seen.setdefault(c["title"], [])
+            del counts[:]
             for m in msgs:
-                if m["from"] == "buyer":
-                    counts[m["text"]] = counts.get(m["text"], 0) + 1
+                counts.append((m["from"], m["text"]))
             self.log.info(
                 "预热会话 %s: 已标记 %d 条历史消息",
-                c["title"], sum(counts.values()),
+                c["title"], sum(1 for f, _ in counts if f == "buyer"),
             )
 
     def _receive_cycle(self, page):
+        try:
+            url = page.url or ""
+        except Exception:
+            url = ""
         convs = page.evaluate(JS_LIST_CONVS)
+        self._last_stats = {
+            "url": url, "convs": len(convs or []), "active": None, "buyer_msgs": 0,
+        }
         if not convs:
+            # 区分两种情况：页面还在工作台/聊天 UI 只是暂无会话（正常），
+            # 与页面已跳走/白屏（需要自愈）
+            try:
+                st = page.evaluate(JS_PAGE_STATE) or {}
+            except Exception:
+                st = {}
+            on_workspace = "workspace" in (st.get("url") or "")
+            if not on_workspace or not st.get("hasInput"):
+                self._empty_cycles += 1
+                self._maybe_recover(page)
+            else:
+                self._empty_cycles = 0
             return
         # 预热被延后过：首次看到会话列表时先补做预热，本周期不产生事件
         if self._pending_prime:
@@ -451,6 +550,7 @@ class FeigeBridge:
             self._active_title = page.evaluate(JS_ACTIVE_TITLE)
         except Exception:
             self._active_title = None
+        self._last_stats["active"] = self._active_title
         # 优先切到有未读的会话（跳过正在处理的）
         for c in convs:
             if c["unread"] > 0 and c["title"] != self._active_title:
@@ -471,6 +571,7 @@ class FeigeBridge:
         conv_titles = {c["title"] for c in convs if c.get("title")}
         if self._active_title and self._active_title in conv_titles:
             self._read_and_emit(page, self._active_title)
+        self._empty_cycles = 0
 
     def _read_and_emit(self, page, title):
         try:
@@ -478,28 +579,38 @@ class FeigeBridge:
         except Exception as e:
             self.log.error("读聊天区异常: %s", repr(e))
             return
-        counts = self._seen.setdefault(title, {})
-        running = {}
-        for m in msgs:
-            if m["from"] != "buyer":
+        prev = self._seen.get(title)
+        cur = [(m["from"], m["text"]) for m in msgs]
+        self._last_stats["buyer_msgs"] = sum(1 for f, _ in cur if f == "buyer")
+        if prev is None:
+            # 首次出现的新会话：只回应最后一条买家消息，避免把历史记录整段刷一遍
+            self._seen[title] = cur
+            buyer_items = [item for item in cur if item[0] == "buyer"]
+            new_items = buyer_items[-1:]
+        else:
+            # 旧快照后缀与新快照前缀做最大重叠匹配，重叠之后即新消息。
+            # 这样列表滚动导致旧气泡被移除时，重复文本的新消息也不会被吞掉。
+            limit = min(len(prev), len(cur))
+            overlap = 0
+            for size in range(limit, 0, -1):
+                if prev[len(prev) - size:] == cur[:size]:
+                    overlap = size
+                    break
+            new_items = cur[overlap:]
+            self._seen[title] = cur
+        for offset, (who, text) in enumerate(new_items):
+            if who != "buyer":
                 continue
-            text = m["text"]
-            running[text] = running.get(text, 0) + 1
-            # 仅当该文本在渲染列表中的累计出现次数超过已见计数时才算新消息，
-            # 支持买家重复发送同一文本（如「在吗」）逐条触发。
-            if running[text] <= counts.get(text, 0):
-                continue
-            counts[text] = running[text]
             ev = {
                 "kind": "buyer_msg",
                 "session": title,
                 "content": text,
                 "msg_id": "dy_%s_%s" % (
-                    title, abs(hash((title, text, running[text]))) % 10**10
+                    title, abs(hash((title, text, offset, int(time.time())))) % 10**10
                 ),
                 "ts": int(time.time()),
             }
-            self.log.info("新买家消息 [%s]: %s", title, m["text"])
+            self.log.info("新买家消息 [%s]: %s", title, text)
             self._event_q.put(ev)
 
     # ---------- 发送 ----------

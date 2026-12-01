@@ -11,6 +11,22 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from bridge.context import ChannelType
+from utils.logger_loguru import get_logger
+
+_logger = get_logger()
+
+
+def _focus_pdd_conversation(recipient_uid, text) -> None:
+    """回复发送成功后，让拼多多后台页面切到该买家会话（仅浏览器桥模式生效）。
+
+    界面同步失败不影响发送结果，因此这里吞掉异常只记日志。
+    """
+    try:
+        from Channel.pinduoduo.pdd_bridge import PddBridge
+
+        PddBridge.instance().focus_conversation(str(recipient_uid), str(text or ""))
+    except Exception as exc:
+        _logger.debug(f"切换拼多多会话失败: error_type={type(exc).__name__}")
 
 
 class ReplySender:
@@ -37,7 +53,11 @@ class PinduoduoSender(ReplySender):
 
     def send_text(self, shop_id, user_id, recipient_uid, text):
         from Channel.pinduoduo.utils.API.send_message import SendMessage
-        return SendMessage(str(shop_id), str(user_id)).send_text(recipient_uid, text)
+        result = SendMessage(str(shop_id), str(user_id)).send_text(recipient_uid, text)
+        if result:
+            # 方案 B：发送成功后让原生后台页面切到该买家会话，PC 端才能看到这条回复
+            _focus_pdd_conversation(recipient_uid, text)
+        return result
 
     def send_image(self, shop_id, user_id, recipient_uid, image_url):
         from Channel.pinduoduo.utils.API.send_message import SendMessage

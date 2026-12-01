@@ -65,6 +65,22 @@ class LLMConfig(BaseModel):
     tool_trust_confirmation: str = Field(default="", description="工具端点信任指纹")
 
 
+class EmbeddingConfig(BaseModel):
+    """向量检索配置，独立于聊天模型，避免复用 llm 段的能力校验。"""
+
+    enabled: bool = Field(default=False, description="是否启用向量检索")
+    vector_backend: str = Field(default="auto", description="向量库后端：auto/chroma/numpy")
+    model_name: str = Field(default="", description="embedding 模型名称")
+    api_key: str = Field(default="", description="API密钥；留空时复用 llm.api_key")
+    api_base: str = Field(default="", description="API地址；留空时复用 llm.api_base")
+    dim: int = Field(default=0, description="向量维度，0 表示按首次返回自动记录")
+    batch_size: int = Field(default=32, description="离线建库时每批文本数量")
+    query_timeout: float = Field(default=1.5, description="在线查询超时（秒）")
+    build_timeout: float = Field(default=60.0, description="离线建库单批超时（秒）")
+    top_k: int = Field(default=5, description="向量召回数量")
+    min_score: float = Field(default=0.35, description="最低余弦相似度")
+
+
 class BusinessHoursConfig(BaseModel):
     """营业时间配置模型"""
     start: str = Field(default="08:00", description="开始时间")
@@ -96,6 +112,10 @@ class ConfigModel(BaseModel):
         default_factory=LLMConfig,
         description="LLM配置"
     )
+    embedding: EmbeddingConfig = Field(
+        default_factory=EmbeddingConfig,
+        description="向量检索配置"
+    )
     prompt: PromptConfig = Field(
         default_factory=PromptConfig,
         description="提示词配置"
@@ -120,6 +140,19 @@ config_base = {
         "tool_policy": ToolPolicy.ENABLED.value,
         "capability_confirmation": "",
         "tool_trust_confirmation": "",
+    },
+    "embedding": {
+        "enabled": False,
+        "vector_backend": "auto",
+        "model_name": "",
+        "api_key": "",
+        "api_base": "",
+        "dim": 0,
+        "batch_size": 32,
+        "query_timeout": 1.5,
+        "build_timeout": 60.0,
+        "top_k": 5,
+        "min_score": 0.35,
     },
     "prompt": {
         "instructions": [
@@ -205,6 +238,11 @@ class Config:
             self._needs_secret_migration = self._has_plaintext_secrets(raw_config_data)
             migrated_config, self._needs_schema_migration = migrate_llm_config(raw_config_data)
             config_data = self._restore_secrets(migrated_config)
+
+            # 旧版本配置文件没有 embedding 段，这里按默认值补齐，避免读取到 None
+            embedding_defaults = copy.deepcopy(config_base["embedding"])
+            embedding_defaults.update(config_data.get("embedding") or {})
+            config_data["embedding"] = embedding_defaults
 
             # 验证配置格式
             validated_config = ConfigModel(**config_data)
@@ -447,25 +485,32 @@ class Config:
     def _protect_secrets(config_data: Dict[str, Any]) -> Dict[str, Any]:
         """Copy config and protect persisted API keys without changing memory."""
         result = copy.deepcopy(config_data)
-        llm = result.get("llm")
-        if isinstance(llm, dict) and "api_key" in llm:
-            llm["api_key"] = protect_secret(llm.get("api_key"))
+        for section in ("llm", "embedding"):
+            block = result.get(section)
+            if isinstance(block, dict) and "api_key" in block:
+                block["api_key"] = protect_secret(block.get("api_key"))
         return result
 
     @staticmethod
     def _restore_secrets(config_data: Dict[str, Any]) -> Dict[str, Any]:
         """Copy config and decrypt values loaded from disk."""
         result = copy.deepcopy(config_data)
-        llm = result.get("llm")
-        if isinstance(llm, dict) and "api_key" in llm:
-            llm["api_key"] = unprotect_secret(llm.get("api_key"))
+        for section in ("llm", "embedding"):
+            block = result.get(section)
+            if isinstance(block, dict) and "api_key" in block:
+                block["api_key"] = unprotect_secret(block.get("api_key"))
         return result
 
     @staticmethod
     def _has_plaintext_secrets(config_data: Dict[str, Any]) -> bool:
-        llm = config_data.get("llm") if isinstance(config_data, dict) else None
-        api_key = llm.get("api_key") if isinstance(llm, dict) else None
-        return bool(api_key) and not str(api_key).startswith("dpapi:v1:")
+        if not isinstance(config_data, dict):
+            return False
+        for section in ("llm", "embedding"):
+            block = config_data.get(section)
+            api_key = block.get("api_key") if isinstance(block, dict) else None
+            if api_key and not str(api_key).startswith("dpapi:v1:"):
+                return True
+        return False
 
     @contextmanager
     def atomic_update(self):

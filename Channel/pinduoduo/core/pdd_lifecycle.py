@@ -36,6 +36,10 @@ class LifecycleMixin:
         username = account_info.get("username", user_id)
         connection_key = f"{shop_id}_{user_id}"
 
+        # 浏览器桥模式自己会打开后台页面，避免再开第二个窗口
+        if not self.use_bridge:
+            self._start_backend_window(account_info)
+
         self.status_manager.update_status(shop_id, user_id, username, ConnectionState.CONNECTING)
 
         if connection_key in self._reconnect_tasks:
@@ -107,6 +111,19 @@ class LifecycleMixin:
                 self._heartbeat_tasks.pop(connection_key, None)
                 self.logger.debug(f"已清理心跳任务: {connection_key}")
 
+            recovery_task = getattr(self, "_recovery_task", None)
+            if recovery_task is not None and not recovery_task.done():
+                recovery_task.cancel()
+                try:
+                    await asyncio.wait_for(recovery_task, timeout=5.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    self.logger.debug("自愈重登任务已取消")
+                except Exception as task_error:
+                    self.logger.error(
+                        f"等待自愈重登任务完成时出错: error_type={type(task_error).__name__}"
+                    )
+            self._recovery_task = None
+
             if connection_key in self._health_tasks:
                 task = self._health_tasks[connection_key]
                 if not task.done():
@@ -129,13 +146,17 @@ class LifecycleMixin:
             if self.ws:
                 await self._safe_close_websocket(self.ws)
                 self.logger.info(f"已关闭店铺 {shop_id} 账号 {username} 的WebSocket连接")
-            else:
+            elif not self.use_bridge:
                 self.logger.warning(f"店铺 {shop_id} 账号 {username} 的WebSocket连接已经关闭或不存在")
 
             await self.cleanup_processing_tasks()
 
             queue_name = make_queue_name(ChannelType.PINDUODUO, shop_id, user_id)
             await self._cleanup_resources(queue_name)
+            if self.use_bridge:
+                await self._stop_bridge()
+            else:
+                await self._stop_backend_window()
 
             self.logger.info(f"成功停止店铺 {shop_id} 账号 {username}")
 
@@ -146,9 +167,14 @@ class LifecycleMixin:
             )
 
     async def init(self, shop_id: str, user_id: str, username: str, on_success: callable, on_failure: callable):
-        """初始化WebSocket连接和消息处理系统"""
+        """初始化消息通道（默认浏览器桥，可切回 WebSocket）。"""
+        self._stop_event = asyncio.Event()
+
+        if self.use_bridge:
+            await self._init_bridge(shop_id, user_id, username, on_success, on_failure)
+            return
+
         try:
-            self._stop_event = asyncio.Event()
 
             # GetToken 同步 HTTP（可能触发重登，耗时较长），放工作线程避免阻塞事件循环
             def _get_access_token():
@@ -308,6 +334,140 @@ class LifecycleMixin:
                 make_queue_name(ChannelType.PINDUODUO, shop_id, user_id)
             )
 
+    async def _init_bridge(self, shop_id: str, user_id: str, username: str, on_success: callable, on_failure: callable):
+        """拼多多浏览器桥初始化（与抖音同构的传输层）。
+
+        只保留浏览器这一个登录客户端：页面负责接收（监听其 WebSocket），
+        回复仍走无状态的 HTTP 接口。避免同账号双登录互踢。
+        """
+        from Channel.pinduoduo.pdd_bridge import PddBridge
+
+        bridge = PddBridge.instance()
+        queue_name = make_queue_name(ChannelType.PINDUODUO, shop_id, user_id)
+        try:
+            await self._setup_message_consumer(queue_name, shop_id, user_id)
+
+            account_info = db_manager.get_account(
+                self.channel_name, shop_id, user_id
+            ) or {}
+            account_info.setdefault("shop_id", shop_id)
+            account_info.setdefault("user_id", user_id)
+            account_info.setdefault("username", username)
+            # get_account 返回的是内部主键，写 cookie 必须用业务侧的真实标识
+            account_info["cookie_shop_id"] = shop_id
+            account_info["cookie_user_id"] = user_id
+
+            try:
+                await asyncio.to_thread(bridge.start, account_info)
+            except Exception as e:
+                self.logger.error(
+                    f"浏览器桥启动异常: {shop_id}-{username}, "
+                    f"error_type={type(e).__name__}"
+                )
+
+            ready = await asyncio.to_thread(bridge.wait_ready, 120.0)
+            if not ready:
+                self.status_manager.update_status(
+                    shop_id, user_id, username, ConnectionState.ERROR, "bridge_not_ready"
+                )
+                self.logger.error(
+                    f"浏览器未就绪（可能未登录）: {shop_id}-{username}，"
+                    f"请在弹出的浏览器中登录拼多多商家后台后重试"
+                )
+                on_failure("拼多多后台未就绪：请在弹出的浏览器中完成登录后重试")
+                return
+
+            self.status_manager.update_status(
+                shop_id, user_id, username, ConnectionState.CONNECTED
+            )
+            self.logger.info(f"连接已建立（浏览器桥）: {shop_id}-{username}")
+            on_success()
+
+            message_task = asyncio.create_task(
+                self._bridge_message_loop(shop_id, user_id, username, queue_name)
+            )
+            stop_task = asyncio.create_task(self._stop_event.wait())
+
+            try:
+                done, pending = await asyncio.wait(
+                    [message_task, stop_task], return_when=asyncio.FIRST_COMPLETED
+                )
+                if message_task in done and stop_task not in done:
+                    message_task.result()
+                    raise ConnectionError("拼多多浏览器桥消息循环意外结束")
+                for task in pending:
+                    task.cancel()
+                    try:
+                        await asyncio.wait_for(task, timeout=3.0)
+                    except (asyncio.CancelledError, asyncio.TimeoutError, asyncio.InvalidStateError):
+                        pass
+                await self._cleanup_resources(queue_name)
+            except asyncio.CancelledError:
+                message_task.cancel()
+                try:
+                    await asyncio.wait_for(message_task, timeout=3.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError, asyncio.InvalidStateError):
+                    pass
+                await self._cleanup_resources(queue_name)
+        except Exception as e:
+            self.status_manager.update_status(
+                shop_id, user_id, username, ConnectionState.ERROR, type(e).__name__
+            )
+            self.logger.error(
+                f"浏览器桥连接错误: {shop_id}-{username}, "
+                f"error_type={type(e).__name__}"
+            )
+            on_failure("拼多多浏览器桥连接错误，请检查日志")
+
+    async def _bridge_message_loop(self, shop_id: str, user_id: str, username: str, queue_name: str):
+        """浏览器桥消息循环：轮询桥事件并送入消息处理管线。"""
+        from Channel.pinduoduo.pdd_bridge import PddBridge
+
+        bridge = PddBridge.instance()
+        self.logger.info(f"消息循环开始（浏览器桥）: {shop_id}-{username}")
+        try:
+            while not (self._stop_event and self._stop_event.is_set()):
+                ev = await asyncio.to_thread(bridge.get_event, 2.0)
+                if not bridge.is_alive and not ev:
+                    raise ConnectionError("拼多多后台窗口已关闭")
+                if not ev:
+                    continue
+                self.logger.info(
+                    f"桥事件出队: session={ev.get('session')} "
+                    f"content={str(ev.get('content'))[:40]}"
+                )
+                while len(self.processing_tasks) >= self.max_concurrent_messages:
+                    done, _ = await asyncio.wait(
+                        list(self.processing_tasks),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    self.processing_tasks.difference_update(done)
+                task = asyncio.create_task(
+                    self._process_bridge_event(ev, shop_id, user_id, username, queue_name)
+                )
+                self.processing_tasks.add(task)
+                task.add_done_callback(self.processing_tasks.discard)
+        except asyncio.CancelledError:
+            self.logger.debug(f"消息循环被取消: {shop_id}-{username}")
+            raise
+        except Exception as e:
+            self.logger.error(
+                f"消息循环异常: {shop_id}-{username}, error_type={type(e).__name__}"
+            )
+            raise
+
+    async def _stop_bridge(self) -> None:
+        """关闭浏览器桥（浏览器窗口随 Playwright 上下文一起关闭）。"""
+        try:
+            from Channel.pinduoduo.pdd_bridge import PddBridge
+
+            bridge = PddBridge.instance()
+            await asyncio.wait_for(asyncio.to_thread(bridge.stop, 8.0), timeout=12.0)
+        except Exception as e:
+            self.logger.warning(
+                f"停止拼多多浏览器桥失败: error_type={type(e).__name__}"
+            )
+
     def request_stop(self):
         """请求停止WebSocket连接"""
         if self._stop_event:
@@ -334,6 +494,19 @@ class LifecycleMixin:
                             f"error_type={type(e).__name__}"
                         )
                 self._reconnect_tasks.pop(connection_key, None)
+
+            recovery_task = getattr(self, "_recovery_task", None)
+            if recovery_task is not None and not recovery_task.done():
+                recovery_task.cancel()
+                try:
+                    await asyncio.wait_for(recovery_task, timeout=5.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    self.logger.debug("自愈重登任务已取消或超时")
+                except Exception as e:
+                    self.logger.error(
+                        f"停止自愈重登任务时出错: error_type={type(e).__name__}"
+                    )
+            self._recovery_task = None
 
             for connection_key, task in list(self._heartbeat_tasks.items()):
                 if not task.done():
@@ -367,12 +540,105 @@ class LifecycleMixin:
                 await self._safe_close_websocket(self.ws)
                 self.ws = None
 
+            if self.use_bridge:
+                await self._stop_bridge()
+            else:
+                await self._stop_backend_window()
+
             self.logger.info("所有连接已停止")
 
         except Exception as e:
             self.logger.error(
                 f"停止所有连接时发生错误: error_type={type(e).__name__}"
             )
+
+    def _start_backend_window(self, account_info: dict) -> None:
+        """随自动回复启动拼多多商家后台窗口（与抖音一致，进程内线程）。"""
+        if getattr(self, "_backend_window", None) is not None:
+            return
+        try:
+            from Channel.pinduoduo.pdd_backend_window import PddBackendWindow
+
+            self._backend_window = PddBackendWindow(account_info)
+            self._backend_window.start()
+        except Exception as e:
+            self.logger.warning(
+                f"拼多多后台窗口启动失败: error_type={type(e).__name__}"
+            )
+
+    async def _stop_backend_window(self) -> None:
+        """关闭拼多多商家后台窗口（浏览器随 Playwright 上下文一起关闭）。"""
+        window = getattr(self, "_backend_window", None)
+        self._backend_window = None
+        if window is None:
+            return
+        try:
+            # 只短暂等待，避免拖住停止流程；未关完的窗口由后台线程继续关闭
+            await asyncio.wait_for(asyncio.to_thread(window.stop, 3.0), timeout=5.0)
+        except Exception as e:
+            self.logger.warning(
+                f"停止拼多多后台窗口失败: error_type={type(e).__name__}"
+            )
+
+    # 被挤下线后的自愈：重登一次会踢掉另一端登录，再重建 WebSocket。
+    # 连续踢下线时限制重试次数，避免与另一端反复互踢触发风控。
+    KICK_RECOVERY_COOLDOWN = 120.0
+    MAX_KICK_RECOVERY_ATTEMPTS = 3
+
+    def _recover_kicked_session(self, shop_id: str, user_id: str, username: str) -> None:
+        """账号被判定「在别处登录」后安排一次重登 + 重建连接。"""
+        if self._stop_event and self._stop_event.is_set():
+            return
+        task = getattr(self, "_recovery_task", None)
+        if task is not None and not task.done():
+            return
+        attempts = getattr(self, "_recovery_attempts", 0)
+        now = time.monotonic()
+        if now - getattr(self, "_last_recovery_at", 0.0) < self.KICK_RECOVERY_COOLDOWN:
+            return
+        if attempts >= self.MAX_KICK_RECOVERY_ATTEMPTS:
+            message = "拼多多账号已在其他端登录，自动重新登录失败次数已达上限，请退出其他端后重新启动自动回复"
+            self.status_manager.update_status(
+                shop_id, user_id, username, ConnectionState.ERROR, message
+            )
+            self.logger.error(f"{message}: {shop_id}-{username}")
+            return
+        self._last_recovery_at = now
+        self._recovery_attempts = attempts + 1
+        self._recovery_task = asyncio.create_task(
+            self._relogin_and_reconnect(shop_id, user_id, username)
+        )
+
+    async def _relogin_and_reconnect(self, shop_id: str, user_id: str, username: str) -> None:
+        """重登拿到新 cookie 后关闭当前连接，交由 _connect_with_retry 重建。"""
+        from Channel.pinduoduo.cookie_utils import perform_relogin
+
+        self.logger.warning(
+            f"账号被判定在别处登录，尝试重新登录: {shop_id}-{username} "
+            f"({self._recovery_attempts}/{self.MAX_KICK_RECOVERY_ATTEMPTS})"
+        )
+        self.status_manager.update_status(
+            shop_id, user_id, username,
+            ConnectionState.RECONNECTING, "账号在其他端登录，正在重新登录",
+        )
+        account_info = db_manager.get_account(self.channel_name, shop_id, user_id) or {}
+        success = await asyncio.to_thread(
+            perform_relogin,
+            self.channel_name, shop_id, user_id,
+            account_info.get("username") or username,
+            account_info.get("password") or "",
+            True,
+        )
+        if not success:
+            self.logger.error(f"被挤下线后重新登录失败: {shop_id}-{username}")
+            return
+        if self._stop_event and self._stop_event.is_set():
+            return
+
+        self.logger.info(f"重新登录成功，重建 WebSocket 连接: {shop_id}-{username}")
+        ws = self.ws
+        if ws is not None and not self._is_ws_closed(ws):
+            await self._safe_close_websocket(ws)
 
     async def _heartbeat_loop(self, websocket, shop_id: str, user_id: str, username: str):
         """心跳检查循环"""

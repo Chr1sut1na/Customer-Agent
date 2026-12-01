@@ -99,6 +99,25 @@ class SyncWorker(QThread):
         self.sync_finished.emit(result.success, result.failed, result.degraded, result.cancelled)
 
 
+class KnowledgeIndexWorker(QThread):
+    """后台重建店铺向量索引，避免阻塞 UI 线程。"""
+
+    finished_signal = pyqtSignal(bool)
+
+    def __init__(self, service, shop_id: int, parent=None):
+        super().__init__(parent)
+        self.service = service
+        self.shop_id = shop_id
+
+    def run(self):
+        ok = True
+        try:
+            self.service.rebuild_shop(self.shop_id)
+        except Exception:
+            ok = False
+        self.finished_signal.emit(ok)
+
+
 class ProductDetailDialog(QDialog):
     """产品知识详情对话框，支持编辑"""
 
@@ -257,6 +276,57 @@ class CsAddEditDialog(QDialog):
             "tags": tags_str,
             "enabled": enabled,
         }
+
+
+class ImportPreviewDialog(QDialog):
+    """文档类导入前的确认框：先看清解析成了什么，再决定入库。"""
+
+    def __init__(self, summary: str, rows: List[Dict], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("导入预览")
+        self.resize(860, 480)
+
+        layout = QVBoxLayout(self)
+        summary_label = QLabel(summary)
+        summary_label.setWordWrap(True)
+        layout.addWidget(summary_label)
+
+        preview = TableWidget()
+        preview.setColumnCount(4)
+        preview.setHorizontalHeaderLabels(["标题", "内容", "标签", "启用"])
+        preview.verticalHeader().setVisible(False)
+        preview.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        preview.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        preview.setAlternatingRowColors(True)
+        preview.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        preview.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        preview.setColumnWidth(0, 200)
+        preview.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        preview.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+
+        sample = rows[:5]
+        preview.setRowCount(len(sample))
+        for row_index, row in enumerate(sample):
+            content = " ".join(str(row.get("content") or "").split())
+            preview.setItem(row_index, 0, QTableWidgetItem(str(row.get("title") or "")))
+            preview.setItem(row_index, 1, QTableWidgetItem(content))
+            preview.setItem(row_index, 2, QTableWidgetItem(str(row.get("tags") or "")))
+            preview.setItem(
+                row_index, 3, QTableWidgetItem("是" if row.get("enabled", True) else "否")
+            )
+        layout.addWidget(preview)
+
+        if len(rows) > len(sample):
+            layout.addWidget(QLabel(f"仅预览前 {len(sample)} 条，共 {len(rows)} 条。"))
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确认导入")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
 
 
 class KnowledgeUI(QWidget):
@@ -478,10 +548,14 @@ class KnowledgeUI(QWidget):
         self.template_cs_btn = PushButton("下载模板")
         self.template_cs_btn.clicked.connect(self._on_download_template_clicked)
 
+        self.rebuild_index_btn = PushButton("重建索引")
+        self.rebuild_index_btn.clicked.connect(self._on_rebuild_index_clicked)
+
         toolbar.addWidget(self.add_cs_btn)
         toolbar.addWidget(self.batch_import_btn)
         toolbar.addWidget(self.export_cs_btn)
         toolbar.addWidget(self.template_cs_btn)
+        toolbar.addWidget(self.rebuild_index_btn)
         toolbar.addStretch()
         toolbar.addWidget(self.tag_label)
         toolbar.addWidget(self.tag_combo)
@@ -872,58 +946,136 @@ class KnowledgeUI(QWidget):
             self._show_message("success", "添加成功")
             self._refresh_cs_table()
 
-    def _on_batch_import_clicked(self):
-        """批量导入客服知识"""
+    def _on_rebuild_index_clicked(self):
+        """后台重建当前店铺的向量索引"""
         if self.current_shop_id is None:
             self._show_message("warning", "请先选择店铺")
             return
 
-        filepath, _ = QFileDialog.getOpenFileName(
-            self,
-            "选择客服话术文件",
-            "",
-            "Excel 文件 (*.xls *.xlsx)",
-        )
-        if not filepath:
+        from service.index_service import get_index_service
+
+        service = get_index_service()
+        if not service.enabled:
+            self._show_message(
+                "warning",
+                "向量检索未启用，请先在配置中填写 embedding 段（enabled/model_name/api_key）",
+            )
             return
 
-        try:
-            parsed = knowledge_io.parse_workbook(filepath)
-        except Exception as e:
-            logger.error(f"客服知识导入失败: error_type={type(e).__name__}")
-            self._show_message("error", f"文件读取失败: {e}")
+        self.rebuild_index_btn.setEnabled(False)
+        self.rebuild_index_btn.setText("建库中...")
+        self._index_worker = KnowledgeIndexWorker(service, self.current_shop_id, self)
+        self._index_worker.finished_signal.connect(self._on_rebuild_index_finished)
+        self._index_worker.start()
+
+    def _on_rebuild_index_finished(self, ok: bool):
+        self.rebuild_index_btn.setEnabled(True)
+        self.rebuild_index_btn.setText("重建索引")
+        if ok:
+            self._show_message("success", "索引重建完成")
+        else:
+            self._show_message("error", "索引重建失败，请检查 embedding 配置与日志")
+
+    def _on_batch_import_clicked(self):
+        """批量导入客服知识：表格按列映射，文档类按语义段落切条。"""
+        if self.current_shop_id is None:
+            self._show_message("warning", "请先选择店铺")
             return
+
+        patterns = " ".join(f"*{ext}" for ext in knowledge_io.UPLOAD_EXTENSIONS)
+        filepaths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择客服知识文件",
+            "",
+            f"知识文件 ({patterns});;所有文件 (*.*)",
+        )
+        if not filepaths:
+            return
+
+        parses = []
+        failures = []
+        for filepath in filepaths:
+            name = os.path.basename(filepath)
+            try:
+                parses.append((name, knowledge_io.parse_upload(filepath)))
+            except Exception as e:
+                logger.error(
+                    f"客服知识导入失败: file={filepath}, error_type={type(e).__name__}"
+                )
+                failures.append((name, str(e)))
+
+        rows = [row for _, parsed in parses for row in parsed.rows]
+        if not rows:
+            detail = "\n".join(f"{name}: {message}" for name, message in failures)
+            self._show_message(
+                "warning",
+                f"没有可导入的内容\n{detail}" if detail else "文件里没有可导入的内容",
+            )
+            return
+
+        # 文档类解析结果不可预测，先让用户确认再入库。
+        if any(parsed.source_type != "table" for _, parsed in parses):
+            if ImportPreviewDialog(self._describe_parses(parses, rows), rows, self).exec() != QDialog.DialogCode.Accepted:
+                return
 
         success, duplicated = self.knowledge_service.batch_import_customer_service(
-            self.current_shop_id, parsed.rows
+            self.current_shop_id, rows
         )
         self._refresh_cs_table()
-        self._report_import_result(parsed, success, duplicated)
+        self._report_import_result(parses, failures, success, duplicated)
 
-    def _report_import_result(self, parsed, success: int, duplicated: int):
+    @staticmethod
+    def _describe_parses(parses, rows) -> str:
+        """导入预览的概况：每个文件解析成多少条、多少标题是自动生成的。"""
+        lines = [f"共解析出 {len(rows)} 条可导入知识："]
+        for name, parsed in parses:
+            detail = f"· {name}（{parsed.source_type}）：{len(parsed.rows)} 条"
+            notes = []
+            if parsed.auto_title_count:
+                notes.append(f"自动生成标题 {parsed.auto_title_count} 条")
+            if parsed.skipped_count:
+                notes.append(f"跳过 {parsed.skipped_count} 条")
+            if notes:
+                detail += "，" + "，".join(notes)
+            lines.append(detail)
+        return "\n".join(lines)
+
+    def _report_import_result(self, parses, failures, success: int, duplicated: int):
         """交代清楚每一条的去向：只给总数的话用户无从修起。"""
+        skipped_total = sum(parsed.skipped_count for _, parsed in parses)
         summary = [f"成功导入 {success} 条"]
         if duplicated:
             summary.append(f"重复跳过 {duplicated} 条")
-        if parsed.skipped_count:
-            summary.append(f"格式问题跳过 {parsed.skipped_count} 条")
+        if skipped_total:
+            summary.append(f"格式问题跳过 {skipped_total} 条")
+        if failures:
+            summary.append(f"{len(failures)} 个文件解析失败")
 
         details = []
-        if not parsed.header_recognized:
-            details.append(
-                "未识别到已知表头，已按默认列顺序（一级分类 / 二级分类 / 话术标题 / 话术内容）解析。\n"
-                "建议使用「下载模板」提供的表头。\n"
-            )
-        if parsed.skipped_count:
-            details.append("以下行未导入：\n" + parsed.describe_skipped())
+        for name, parsed in parses:
+            if not parsed.header_recognized:
+                details.append(
+                    f"{name}：未识别到已知表头，已按默认列顺序"
+                    "（一级分类 / 二级分类 / 话术标题 / 话术内容）解析。\n"
+                    "建议使用「下载模板」提供的表头。\n"
+                )
+            if parsed.auto_title_count:
+                details.append(f"{name}：{parsed.auto_title_count} 条标题由正文首句自动生成。")
+            if parsed.skipped_count:
+                details.append(f"{name}：\n{parsed.describe_skipped()}")
+        for name, message in failures:
+            details.append(f"{name}：解析失败 —— {message}")
 
+        has_warning = bool(
+            skipped_total
+            or failures
+            or any(not parsed.header_recognized for _, parsed in parses)
+        )
         box = QMessageBox(self)
         box.setWindowTitle("导入结果")
         box.setText("，".join(summary))
         box.setIcon(
-            QMessageBox.Icon.Warning
-            if (parsed.skipped_count or not parsed.header_recognized)
-            else QMessageBox.Icon.Information
+            QMessageBox.Icon.Warning if has_warning else QMessageBox.Icon.Information
         )
         if details:
             box.setDetailedText("\n".join(details))

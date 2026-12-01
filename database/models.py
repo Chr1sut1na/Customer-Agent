@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -124,6 +125,68 @@ class CustomerServiceKnowledge(Base):
 
     def __repr__(self):
         return f"<CustomerServiceKnowledge(title='{self.title}', enabled={self.enabled})>"
+
+
+class KnowledgeChunk(Base):
+    """RAG 分块：文本与向量的事实来源，向量库只是可重建的检索缓存。"""
+
+    __tablename__ = "knowledge_chunks"
+    __table_args__ = (UniqueConstraint("uid", name="uix_knowledge_chunk_uid"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    uid = Column(String(160), nullable=False)
+    shop_id = Column(Integer, ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True)
+    source_type = Column(String(32), nullable=False)
+    source_id = Column(Integer, nullable=False)
+    chunk_index = Column(Integer, default=0, nullable=False)
+    text = Column(Text, nullable=False)
+    text_hash = Column(String(64), nullable=False)
+    token_count = Column(Integer, default=0, nullable=False)
+    embedding = Column(LargeBinary, nullable=True)
+    embedding_model = Column(String(128), nullable=True)
+    embedding_dim = Column(Integer, nullable=True)
+    enabled = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    def __repr__(self):
+        return f"<KnowledgeChunk(uid='{self.uid}', source_type='{self.source_type}')>"
+
+
+class KnowledgeDocument(Base):
+    """导入的原始文档记录，用于去重和解析失败追踪。"""
+
+    __tablename__ = "knowledge_documents"
+    __table_args__ = (UniqueConstraint("shop_id", "file_hash", name="uix_knowledge_document_shop_hash"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    shop_id = Column(Integer, ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True)
+    filename = Column(String(255), nullable=False)
+    file_type = Column(String(32), nullable=False)
+    file_hash = Column(String(64), nullable=False)
+    status = Column(String(32), default="pending", nullable=False)
+    error = Column(Text, nullable=True)
+    chunk_count = Column(Integer, default=0, nullable=False)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    def __repr__(self):
+        return f"<KnowledgeDocument(filename='{self.filename}', status='{self.status}')>"
+
+
+class EmbeddingMeta(Base):
+    """记录当前索引使用的 embedding 模型与维度，用于检测换模型。"""
+
+    __tablename__ = "embedding_meta"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    model_name = Column(String(128), nullable=False)
+    dim = Column(Integer, nullable=False)
+    normalized = Column(Boolean, default=True, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    def __repr__(self):
+        return f"<EmbeddingMeta(model_name='{self.model_name}', dim={self.dim})>"
 
 
 class HandoffMarker(Base):

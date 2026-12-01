@@ -104,6 +104,8 @@ class CustomerServiceIoUITests(unittest.TestCase):
             knowledge_service=mock.Mock(),
             _show_message=lambda level, text: self.messages.append((level, text)),
             _refresh_cs_table=mock.Mock(),
+            _describe_parses=lambda parses, rows: "导入预览",
+            _report_import_result=mock.Mock(),
         )
 
     def _path(self, name):
@@ -150,11 +152,14 @@ class CustomerServiceIoUITests(unittest.TestCase):
         self.assertTrue(Path(target).exists())
         self.assertEqual(len(knowledge_io.parse_workbook(target).rows), 2)
 
-    def _report(self, parsed, success=1, duplicated=0):
+    def _report(self, parsed, success=1, duplicated=0, failures=None):
+        parses = [("cs.xlsx", parsed)]
         with mock.patch.object(knowledge_ui, "QMessageBox", wraps=knowledge_ui.QMessageBox) as box:
             instance = mock.Mock()
             box.return_value = instance
-            knowledge_ui.KnowledgeUI._report_import_result(self.view, parsed, success, duplicated)
+            knowledge_ui.KnowledgeUI._report_import_result(
+                self.view, parses, failures or [], success, duplicated
+            )
         return instance
 
     def test_import_report_lists_skipped_rows_with_reasons(self):
@@ -177,6 +182,34 @@ class CustomerServiceIoUITests(unittest.TestCase):
         instance = self._report(parsed, success=1, duplicated=2)
         self.assertIn("重复跳过 2 条", instance.setText.call_args.args[0])
         instance.setDetailedText.assert_not_called()
+
+    def _import_file(self, target, accepted=True):
+        self.view.knowledge_service.batch_import_customer_service.return_value = (1, 0)
+        with mock.patch.object(
+            knowledge_ui.QFileDialog, "getOpenFileNames", return_value=([target], "")
+        ), mock.patch.object(knowledge_ui, "ImportPreviewDialog") as dialog:
+            dialog.return_value.exec.return_value = (
+                knowledge_ui.QDialog.DialogCode.Accepted
+                if accepted
+                else knowledge_ui.QDialog.DialogCode.Rejected
+            )
+            knowledge_ui.KnowledgeUI._on_batch_import_clicked(self.view)
+        return dialog
+
+    def test_markdown_import_previews_then_persists_rows(self):
+        target = self._path("policy.md")
+        Path(target).write_text("# 售后\n\n## 退换货\n\n七天无理由\n", encoding="utf-8")
+        dialog = self._import_file(target)
+        self.assertTrue(dialog.called)
+        rows = self.view.knowledge_service.batch_import_customer_service.call_args.args[1]
+        self.assertEqual(rows[0]["title"], "退换货")
+        self.assertEqual(rows[0]["tags"], "售后")
+
+    def test_preview_rejection_aborts_writing(self):
+        target = self._path("policy.md")
+        Path(target).write_text("# 售后\n\n## 退换货\n\n七天无理由\n", encoding="utf-8")
+        self._import_file(target, accepted=False)
+        self.view.knowledge_service.batch_import_customer_service.assert_not_called()
 
 
 if __name__ == "__main__":

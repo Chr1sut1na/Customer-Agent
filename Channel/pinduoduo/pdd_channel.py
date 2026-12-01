@@ -79,6 +79,9 @@ class PDDChannel(ConnectionMixin, MessageHandlerMixin, LifecycleMixin, StatusMix
         self.business_hours = config.get(
             "business_hours", {"start": "08:00", "end": "23:00"}
         )
+        # 浏览器桥模式（默认）：只保留网页一个登录客户端，页面收消息、HTTP 发回复。
+        # 同账号双登录会互踢，需要纯 WebSocket 时把 pinduoduo_use_bridge 设为 False。
+        self.use_bridge = bool(config.get("pinduoduo_use_bridge", True))
         # Keep the legacy attribute for third-party callers.
         self.businessHours = self.business_hours
 
@@ -95,6 +98,14 @@ class PDDChannel(ConnectionMixin, MessageHandlerMixin, LifecycleMixin, StatusMix
         self._reconnect_tasks: Dict[str, asyncio.Task] = {}
         self._heartbeat_tasks: Dict[str, asyncio.Task] = {}
         self._health_tasks: Dict[str, asyncio.Task] = {}  # cookie 健康检查任务
+
+        # 被挤下线（账户在别处登录）后的自愈状态
+        self._recovery_task: Optional[asyncio.Task] = None
+        self._recovery_attempts = 0
+        self._last_recovery_at = 0.0
+
+        # 拼多多商家后台窗口，随自动回复启动/停止（进程内线程）
+        self._backend_window = None
 
         # 性能优化：并发控制和任务管理
         self.max_concurrent_messages = max_concurrent_messages

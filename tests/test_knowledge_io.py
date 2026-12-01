@@ -243,5 +243,100 @@ class BatchImportPersistenceTests(unittest.TestCase):
         self.assertEqual(stored, {"发货": ("物流", True), "退换": ("售后", False)})
 
 
+class MultiFormatImportTests(unittest.TestCase):
+    """表格之外的格式：csv / tsv / md / txt / docx 都要切成语义条目。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _write(self, name, text, encoding="utf-8"):
+        path = Path(self.tmp.name) / name
+        path.write_text(text, encoding=encoding)
+        return str(path)
+
+    def test_csv_uses_same_header_mapping_as_excel(self):
+        path = self._write(
+            "cs.csv",
+            "标题,内容,标签,启用\n发货时间,当天发出,物流,是\n退换,七天无理由,售后,否\n",
+        )
+        parsed = knowledge_io.parse_upload(path)
+        self.assertEqual(parsed.source_type, "table")
+        self.assertEqual([row["title"] for row in parsed.rows], ["发货时间", "退换"])
+        self.assertFalse(parsed.rows[1]["enabled"])
+
+    def test_gbk_csv_is_decoded(self):
+        path = self._write("cs_gbk.csv", "标题,内容\n发货时间,当天发出\n", encoding="gbk")
+        self.assertEqual(knowledge_io.parse_upload(path).rows[0]["title"], "发货时间")
+
+    def test_tsv_is_supported(self):
+        path = self._write("cs.tsv", "标题\t内容\n发货时间\t当天发出\n")
+        self.assertEqual(knowledge_io.parse_upload(path).rows[0]["content"], "当天发出")
+
+    def test_markdown_headings_become_entries_with_parent_as_tags(self):
+        path = self._write(
+            "policy.md",
+            "# 售后政策\n\n## 退换货\n\n七天无理由退换，运费买家承担。\n",
+        )
+        parsed = knowledge_io.parse_upload(path)
+        self.assertEqual(parsed.source_type, "markdown")
+        self.assertEqual(parsed.rows[0]["title"], "退换货")
+        self.assertEqual(parsed.rows[0]["tags"], "售后政策")
+        self.assertIn("七天无理由", parsed.rows[0]["content"])
+
+    def test_txt_with_title_colon_is_split(self):
+        path = self._write("faq.txt", "发货时间：当天16点前发出\n\n退换货：支持七天无理由\n")
+        parsed = knowledge_io.parse_upload(path)
+        self.assertEqual([row["title"] for row in parsed.rows], ["发货时间", "退换货"])
+        self.assertEqual(parsed.rows[1]["content"], "支持七天无理由")
+        self.assertEqual(parsed.auto_title_count, 0)
+
+    def test_txt_without_structure_gets_auto_title(self):
+        path = self._write(
+            "raw.txt",
+            "亲爱的顾客您好，本店所有商品默认顺丰包邮，偏远地区除外，感谢理解与支持。\n",
+        )
+        parsed = knowledge_io.parse_upload(path)
+        self.assertEqual(parsed.auto_title_count, 1)
+        self.assertTrue(parsed.rows[0]["title"].endswith("…"))
+
+    def test_long_paragraph_is_split_into_numbered_entries(self):
+        path = self._write("long.md", "# 政策\n\n## 长条款\n\n" + "甲" * 900 + "\n")
+        parsed = knowledge_io.parse_upload(path)
+        self.assertGreater(len(parsed.rows), 1)
+        self.assertTrue(
+            all(len(row["content"]) <= knowledge_io.MAX_ROW_CHARS for row in parsed.rows)
+        )
+        self.assertEqual(parsed.rows[0]["title"], "长条款(1/3)")
+
+    def test_docx_headings_and_tables_are_imported(self):
+        from docx import Document
+
+        path = str(Path(self.tmp.name) / "cs.docx")
+        document = Document()
+        document.add_heading("售后服务", level=1)
+        document.add_heading("退换货", level=2)
+        document.add_paragraph("支持七天无理由退换。")
+        table = document.add_table(rows=2, cols=2)
+        table.rows[0].cells[0].text = "标题"
+        table.rows[0].cells[1].text = "内容"
+        table.rows[1].cells[0].text = "发货时间"
+        table.rows[1].cells[1].text = "当天16点前发出"
+        document.save(path)
+
+        parsed = knowledge_io.parse_upload(path)
+        titles = [row["title"] for row in parsed.rows]
+        self.assertIn("退换货", titles)
+        self.assertIn("发货时间", titles)
+        self.assertNotIn("表格1", titles)
+        body = next(row for row in parsed.rows if row["title"] == "退换货")
+        self.assertEqual(body["tags"], "售后服务")
+
+    def test_unsupported_extension_is_rejected(self):
+        path = self._write("data.html", "<html></html>")
+        with self.assertRaises(ValueError):
+            knowledge_io.parse_upload(path)
+
+
 if __name__ == "__main__":
     unittest.main()

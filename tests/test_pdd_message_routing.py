@@ -298,9 +298,13 @@ class _Harness(MessageHandlerMixin):
         self.queue_manager = _StubQueueManager()
         self._account_agent = _StubAgent()
         self.immediate_calls = []
+        self.recovery_calls = []
 
     async def _handle_immediate_message(self, context, shop_id, user_id):
         self.immediate_calls.append(context)
+
+    def _recover_kicked_session(self, shop_id, user_id, username):
+        self.recovery_calls.append((shop_id, user_id, username))
 
 
 def make_context(msg: PDDChatMessage):
@@ -404,6 +408,19 @@ class DispatchTest(unittest.TestCase):
         self._dispatch(envelope("system", PDDMsgType.SYSTEM_PUSH,
                                 content="账户在别处登录 请刷新重登。"))
         self.assertIn("warning", self.h.logger.levels())
+
+    def test_kicked_push_triggers_session_recovery(self):
+        """被挤下线后必须触发重登，否则连接表面存活但收不到买家消息。"""
+        self._dispatch(envelope("system", PDDMsgType.SYSTEM_PUSH,
+                                content="账户在别处登录 请刷新重登。"))
+        self.assertEqual(
+            self.h.recovery_calls, [("591119888", "149439461", "149439461")]
+        )
+
+    def test_other_system_push_does_not_trigger_recovery(self):
+        self._dispatch(envelope("system", PDDMsgType.SYSTEM_PUSH,
+                                content="店铺已打烊"))
+        self.assertEqual(self.h.recovery_calls, [])
 
     def test_auth_is_logged_at_info(self):
         """auth 鉴权结果必须可见；内容已归一化为 JSON 字符串。"""

@@ -4,7 +4,7 @@
 
 根据关键词和店铺ID搜索客服知识。
 """
-from typing import Optional
+from typing import Optional, Union
 from pydantic import BaseModel, Field
 from Agent.CustomerAgent.custom.tool_decorator import agent_tool
 
@@ -20,12 +20,12 @@ def _get_knowledge_service() -> KnowledgeService:
 class SearchCustomerServiceKnowledgeParams(BaseModel):
     """搜索客服知识参数"""
     query: str = Field(..., description="搜索关键词（必须提供）")
-    shop_id: int = Field(..., description="店铺ID（必须提供）")
+    shop_id: Optional[Union[str, int]] = Field(default=None, description="店铺ID（必须提供）")
 
 
 @agent_tool(
     name="search_customer_service_knowledge",
-    description="搜索客服知识库，查找售后政策、常见问题解答、物流信息等客服知识。当用户询问售后、物流、退款等非产品特定问题时使用此工具。",
+    description="搜索客服知识库，查找商品介绍、规格参数、用法、价格，以及售后政策、物流、退换货等知识。商品咨询和售后问题都应先调用此工具；query 传核心关键词（如「海飞丝 洗发水」），不要传整句口语问句。",
     param_model=SearchCustomerServiceKnowledgeParams,
 )
 def search_customer_service_knowledge(params: SearchCustomerServiceKnowledgeParams) -> str:

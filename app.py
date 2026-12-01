@@ -18,6 +18,7 @@
 - PDDChannel 每个 AutoReplyThread 独立实例，共享 ConnectionStatusManager
 """
 import sys
+import atexit
 import ctypes
 import os
 from pathlib import Path
@@ -85,6 +86,10 @@ def main():
 
     # 将窗口设为应用级别的变量，防止被垃圾回收
     app.main_window = window
+
+    # 兜底：进程退出（含终端 Ctrl+C）时停止后台线程并关闭拼多多可视化窗口
+    from ui.auto_reply.manager import auto_reply_manager
+    atexit.register(auto_reply_manager.stop_all)
 
     # 运行 Qt 事件循环
     sys.exit(app.exec())

@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 from bridge.context import ChannelType, Context, ContextType
-from Channel.pinduoduo.message_rules import Action, effective_action
+from Channel.pinduoduo.message_rules import Action, Origin, effective_action
 from Channel.pinduoduo.pdd_message import PDDChatMessage
 from database import db_manager
 from utils.logger_loguru import get_logger
+
+# type=30 系统推送「账户在别处登录 请刷新重登。」表示本连接已被挤下线：
+# 连接不会断开、心跳仍然成功，但买家消息不再下发，必须主动重登才能恢复。
+_SESSION_KICKED_MARKERS = ("别处登录",)
 
 
 class MessageHandlerMixin:
@@ -74,6 +79,9 @@ class MessageHandlerMixin:
             )
 
             pdd_message = PDDChatMessage(message_data)
+            # 能收到非系统推送，说明本连接确实在收消息，重置被挤下线的自愈计数
+            if getattr(self, "_recovery_attempts", 0) and pdd_message.origin is not Origin.SYSTEM:
+                self._recovery_attempts = 0
             context = await asyncio.to_thread(
                 self._convert_to_context, pdd_message, shop_id, user_id, username
             )
@@ -87,7 +95,65 @@ class MessageHandlerMixin:
             self.logger.error("invalid websocket JSON message")
         except Exception as exc:
             self.logger.error(
-                f"websocket message handling failed: error_type={type(exc).__name__}"
+                f"websocket message handling failed: error_type={type(exc).__name__}, "
+                f"detail={str(exc)[:200]}"
+            )
+
+    async def _process_bridge_event(
+        self,
+        event: dict,
+        shop_id: str,
+        user_id: str,
+        username: str,
+        queue_name: str,
+    ) -> None:
+        """处理拼多多浏览器桥事件（与抖音桥相同的接收入口）。
+
+        event 形如 {"kind": "buyer_msg", "session": <买家uid>, "nickname": <昵称>,
+                     "content": <文本>, "msg_id": ..., "ts": ...}
+        构造成 PDDChatMessage 兼容的推送帧，复用 WS 的转换与分派管线。
+        """
+        if not event or event.get("kind") != "buyer_msg":
+            return
+        buyer_uid = str(event.get("session") or "")
+        content = str(event.get("content") or "")
+        if not buyer_uid or not content.strip():
+            return
+        nickname = str(event.get("nickname") or "")
+        msg_dict = {
+            "response": "push",
+            "message": {
+                "msg_id": str(event.get("msg_id") or ""),
+                "nickname": nickname or buyer_uid,
+                "from": {"role": "user", "uid": buyer_uid},
+                "to": {"role": "mall_cs", "uid": ""},
+                "content": content,
+                "type": 0,
+                # 服务端 ts 为数值，转换层会统一 str()
+                "ts": int(float(event.get("ts") or time.time())),
+            },
+        }
+        try:
+            pdd_message = PDDChatMessage(msg_dict)
+            context = await asyncio.to_thread(
+                self._convert_to_context, pdd_message, shop_id, user_id, username
+            )
+            if not context:
+                self.logger.warning(
+                    f"桥事件未能转成上下文，已丢弃: uid={buyer_uid}, "
+                    f"type={msg_dict['message']['type']}"
+                )
+                return
+            self.logger.info(
+                f"拼多多桥消息进入分派: uid={buyer_uid}, content={content[:40]}"
+            )
+            await self._dispatch_by_action(
+                context, shop_id, user_id, queue_name, pdd_message
+            )
+        except Exception as exc:
+            self.logger.error(
+                f"拼多多桥消息处理失败: error_type={type(exc).__name__}, "
+                f"detail={str(exc)[:200]}"
             )
 
     def _resolve_action(self, pdd_message: PDDChatMessage) -> Action:
@@ -246,7 +312,10 @@ class MessageHandlerMixin:
         )
         # type=30 实测为「账户在别处登录 请刷新重登。」，需运维可见
         if pdd_type == 30 and context.content:
-            self.logger.warning(f"{message}, content={str(context.content)[:120]}")
+            content = str(context.content)
+            self.logger.warning(f"{message}, content={content[:120]}")
+            if any(marker in content for marker in _SESSION_KICKED_MARKERS):
+                self._schedule_session_recovery(context)
         elif context.type == ContextType.TRANSFER:
             # 默认日志级别是 INFO（utils/logger_loguru.DEFAULT_LOG_LEVEL），
             # 转接若记在 debug 等于没记；而「转接通知可排查」正是
@@ -254,6 +323,23 @@ class MessageHandlerMixin:
             self.logger.info(f"{message}, content={str(context.content)[:120]}")
         else:
             self.logger.debug(message)
+
+    def _schedule_session_recovery(self, context: Context) -> None:
+        """被挤下线后触发重登并重建连接。
+
+        具体实现在 LifecycleMixin；测试替身只组合了本 Mixin，
+        没有生命周期能力时静默跳过，不影响消息分派。
+        """
+        recover = getattr(self, "_recover_kicked_session", None)
+        if recover is None:
+            return
+        kwargs = context.kwargs
+        shop_id = str(getattr(kwargs, "shop_id", "") or "")
+        user_id = str(getattr(kwargs, "user_id", "") or "")
+        username = str(getattr(kwargs, "username", "") or user_id)
+        if not shop_id or not user_id:
+            return
+        recover(shop_id, user_id, username)
 
     async def _handle_immediate_message(
         self,
@@ -314,7 +400,9 @@ class MessageHandlerMixin:
             to_user=str(pdd_message.to_user or ""),
             to_uid=str(pdd_message.to_uid or ""),
             nickname=str(pdd_message.nickname or ""),
-            timestamp=pdd_message.timestamp,
+            # 服务端下发的 ts 是整数（毫秒时间戳），而 PinduoduoKwargs.timestamp
+            # 声明为 Optional[str]，不转换会触发 Pydantic ValidationError 丢消息
+            timestamp=str(pdd_message.timestamp) if pdd_message.timestamp is not None else None,
             user_msg_type=pdd_message.user_msg_type,
             shop_id=str(shop_id),
             user_id=str(user_id),
