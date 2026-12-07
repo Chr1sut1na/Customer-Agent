@@ -92,6 +92,56 @@ class DouyinSender(ReplySender):
         return SendMessage(str(shop_id), str(user_id))._degraded_not_implemented("send_product_card")
 
     def get_cs_list(self, shop_id, user_id):
+        """抖音在线客服列表：**观察模式，恒返回 None**。
+
+        这里刻意不返回真实列表。keyword_handler.handle() 的判定是
+
+            if cs_list and isinstance(cs_list, dict):
+                if available: <转接>
+                else: <回复"没有其他客服在线">
+
+        而抖音的 transfer_to_cs 目前必然返回 success=False（转接协议未逆向），
+        所以一旦这里返回 dict，转人工关键词命中后会走进"转接失败"或
+        "没有客服在线"分支，再把 return False 交给 AI —— 买家平白多挨一句
+        错误提示，AI 回复还会被 Keywords 抢答。这不是本次想要的。
+
+        本步骤只做能力探测：真实调用 API 层已实现的 getAssignCsList()，
+        把"查到几个、是真实在线列表还是兜底造出来的"打进日志，供判断
+        抖音侧转接是否值得继续做。返回 None 保证现有行为一字不变。
+        """
+        try:
+            from Channel.douyin.utils.API.send_message import SendMessage
+
+            api = SendMessage(str(shop_id), str(user_id))
+            cs_list = api.getAssignCsList()
+            # 兜底路径会用构造入参造一个 cs_{shop}_{user}，它与 my_cs_uid
+            # 完全相同，过滤后必然"无可用客服"。不打标记就会被误读成
+            # "确实没有客服在线"，从而得出错误结论。
+            self_uid = f"cs_{shop_id}_{user_id}"
+            others = [uid for uid in (cs_list or {}) if uid != self_uid]
+            names = [
+                (cs_list or {}).get(uid, {}).get("username") or "?"
+                for uid in others
+            ]
+            # 注意：_logger 是 loguru，只认 {} 风格，不认 %s/%d，
+            # 用 % 占位符会把 %d 原样打进日志（等于白打）。
+            if others:
+                _logger.info(
+                    f"【转接探测】抖音在线客服（不含自己）{len(others)} 个: "
+                    f"{'、'.join(names)}; shop={shop_id}"
+                )
+            else:
+                _logger.info(
+                    f"【转接探测】抖音在线客服（不含自己）0 个; shop={shop_id}, "
+                    f"原始条目={len(cs_list or {})}; "
+                    f"若原始条目恰好只有自己，说明是兜底构造而非真实在线列表"
+                )
+        except Exception as exc:
+            _logger.warning(
+                f"【转接探测】抖音客服列表查询失败: "
+                f"error_type={type(exc).__name__}"
+            )
+        # 观察模式：始终返回 None，绝不改变转人工的现有行为
         return None
 
     def transfer_to_cs(self, shop_id, user_id, recipient_uid, cs_uid):

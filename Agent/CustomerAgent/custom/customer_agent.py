@@ -289,6 +289,11 @@ class CustomerAgent(Bot):
                 messages, dependencies, session_id=session_id
             )
 
+            # 出站闸门：拦掉模型主动说出的内部经营信息（成本价/供应商/毛利等）。
+            # 必须在写历史之前：历史要和买家真正看到的内容一致，否则下一轮
+            # 模型会以为自己说过，接着往下展开。
+            final_content = self._guard_reply(final_content, session_id)
+
             # 保存最终回复到历史（DB 写入放工作线程，避免阻塞事件循环）
             await asyncio.to_thread(
                 self._session_manager.add_message,
@@ -304,6 +309,38 @@ class CustomerAgent(Bot):
                 f"CustomerAgent 回复失败: error_type={type(e).__name__}"
             )
             return Reply(ReplyType.TEXT, "抱歉，我现在无法回复，请稍后再试。")
+
+    # 整条回复都被判为内部信息时发给买家的兜底话术。
+    # 刻意只拒绝 + 递话头，不编造商品信息：此时我们不知道模型原本想说什么，
+    # 编一句具体卖点比不回答更容易出错。
+    _LEAK_FALLBACK_REPLY = "亲，这个属于我们的内部信息哦，不太方便透露～还有其他想了解的吗？😊"
+
+    def _guard_reply(self, content: str, session_id: str) -> str:
+        """删掉回复里提到内部经营信息的句子。
+
+        知识库侧的脱敏认的是键值对写法（`成本价(元): 30.20`），管不住模型
+        用自己的话复述（「这款成本价是30.2元」）。这一层按句拦截兜底。
+
+        买家主动追问成本价时，模型被提示词要求回答"不方便透露"，那种回复
+        本身不含内部词，不会被误删。
+        """
+        from utils.knowledge_sanitizer import has_internal_leak, strip_internal_leak
+
+        text = content or ""
+        if not has_internal_leak(text):
+            return text
+
+        cleaned = strip_internal_leak(text)
+        logger.warning(
+            f"回复含内部经营信息，已按句拦截: session_id={session_id}, "
+            f"原件长度={len(text)}, 剩余长度={len(cleaned)}"
+        )
+        if cleaned:
+            return cleaned
+        logger.warning(
+            f"回复整条均为内部经营信息，改用兜底话术: session_id={session_id}"
+        )
+        return self._LEAK_FALLBACK_REPLY
 
     async def _run_agent_loop(
         self,

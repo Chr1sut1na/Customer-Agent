@@ -56,6 +56,41 @@ def _find_edge():
     return None
 
 
+def _is_valid_conv_title(title) -> bool:
+    """判断一个 [title] 值是否可能是买家会话名。
+
+    未读角标同样是 [title]（如 title="1"），且 DOM 序排在会话名之前。
+    放行它会在 receive_cycle 里产生幽灵会话：程序「切到会话 1」，
+    聊天区其实还是原来那位买家，同一条消息就被按两个会话名各读一遍、
+    各回一遍（现场日志 `切换到有未读的会话: 1` + 同一句话回两遍）。
+    """
+    value = (title or "").strip()
+    if not value or len(value) > 40:
+        return False
+    # 纯数字是未读角标/页码之类 UI 元素，不是买家会话
+    if value.isdigit():
+        return False
+    # 买家名一般不含换行；带换行的多是多行 UI 文案
+    if "\n" in value:
+        return False
+    return True
+
+
+# 落盘状态最多保留多久：超过这个时间的快照说明程序很久没跑，
+# 期间的历史消息不该因为「没见过」就重新回复一遍。
+STATE_MAX_AGE_SECONDS = 24 * 3600
+
+
+def default_state_path():
+    """渲染快照的落盘路径（temp 目录，跨进程重启保留）。"""
+    try:
+        from utils.runtime_path import ensure_temp_dir
+
+        return ensure_temp_dir("bridge") / "feige_seen_state.json"
+    except Exception:
+        return None
+
+
 def _logger():
     lg = logging.getLogger("FeigeBridge")
     if not lg.handlers:
@@ -85,26 +120,46 @@ def _logger():
 JS_LIST_CONVS = """
 () => {
   const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+  // 未读角标也是 [title]（title="1"），且在 DOM 序中排在会话名之前。
+  // 直接取第一个 [title] 会拿到角标，程序随后「切到会话 1」并重复读同一段
+  // 聊天记录（现场日志：切换到有未读的会话: 1 -> 同一句话回两遍）。
+  const pickTitle = (root) => {
+    for (const t of root.querySelectorAll('[title]')) {
+      const v = norm(t.getAttribute('title'));
+      if (!v || v.length > 40 || /^\\d+$/.test(v)) continue;
+      return v;
+    }
+    return '';
+  };
   const out = [];
   const seen = new Set();
+  // 未读数解析：飞鸽的未读有两种呈现——数字角标（"2"）和纯红点（无数字）。
+  // 纯红点同样表示"买家在等"，必须算作 unread>0，否则首次运行时会把
+  // 正在等回复的会话整段当历史吞掉。另外列表项文本里的「1分19秒」
+  // 「136秒后超时」是平台的等待计时，也说明买家在等。
+  const readUnread = (root, text) => {
+    let unread = 0;
+    for (const b of root.querySelectorAll('.auxo-badge')) {
+      const m = norm(b.textContent).match(/\\d+/);
+      if (m) unread = Math.max(unread, parseInt(m[0], 10));
+      else if (norm(b.textContent) === '') unread = Math.max(unread, 1); // 纯红点
+    }
+    if (!unread && /\\d+\\s*秒钟?后超时|\\d+\\s*秒钟待回复/.test(text)) unread = 1;
+    return unread;
+  };
   // 优先按新版会话项容器解析：裸 div[title] 会把校验提示/下拉框误当成会话
   // （曾出现幽灵会话「手机号码不能为空」），qa-conversation-chat-item 才是会话项。
   for (const el of document.querySelectorAll('[data-qa-id="qa-conversation-chat-item"]')) {
-    const tEl = el.querySelector('[title]');
-    const t = tEl ? norm(tEl.getAttribute('title')) : '';
+    const t = pickTitle(el);
     if (!t || seen.has(t)) continue;
     seen.add(t);
-    let unread = 0;
-    for (const b of el.querySelectorAll('.auxo-badge')) {
-      const m = norm(b.textContent).match(/\\d+/);
-      if (m) unread = Math.max(unread, parseInt(m[0], 10));
-    }
-    out.push({title: t, unread: unread, preview: norm(el.textContent).slice(0, 60)});
+    const text = norm(el.textContent);
+    out.push({title: t, unread: readUnread(el, text), preview: text.slice(0, 60)});
   }
   if (out.length) return out;
   // 回退：旧结构 div[title]
   for (const el of document.querySelectorAll('div[title]')) {
-    const t = (el.getAttribute('title') || '').trim();
+    const t = norm(el.getAttribute('title'));
     if (!t || t.length > 20 || seen.has(t)) continue;
     // 买家名一般不含空格/换行；UI 标题一般含空格或更长
     if (/\\s/.test(t)) continue;
@@ -154,7 +209,7 @@ JS_ACTIVE_TITLE = """
     if (!el.querySelectorAll) continue;
     for (const t of el.querySelectorAll('[title]')) {
       const v = (t.getAttribute('title') || '').trim();
-      if (v && v.length <= 20 && !/\\s/.test(v) && !/^\\d+$/.test(v)) return v;
+      if (v && v.length <= 40 && !/\\s/.test(v) && !/^\\d+$/.test(v)) return v;
     }
   }
   // 2) 兜底：输入框 placeholder "发送给 X，..."
@@ -169,12 +224,21 @@ JS_ACTIVE_TITLE = """
 
 JS_CLICK_CONV = """
 (name) => {
+  // 会话项的 [title] 里，未读角标（title="1"）排在会话名之前，
+  // 直接取第一个 [title] 会把点击目标认成角标数字。
+  const pickTitle = (root) => {
+    for (const t of root.querySelectorAll('[title]')) {
+      const v = (t.getAttribute('title') || '').trim();
+      if (!v || v.length > 40 || /^\\d+$/.test(v)) continue;
+      return v;
+    }
+    return '';
+  };
   // 优先点击新版会话项容器（点击内层 title 节点不一定能触发选中）
   for (const item of document.querySelectorAll('[data-qa-id="qa-conversation-chat-item"]')) {
-    const t = item.querySelector('[title]');
-    if (t && (t.getAttribute('title') || '').trim() === name) { item.click(); return true; }
+    if (pickTitle(item) === name) { item.click(); return true; }
   }
-  const el = [...document.querySelectorAll('div[title]')].find(e => e.getAttribute('title') === name);
+  const el = [...document.querySelectorAll('div[title]')].find(e => (e.getAttribute('title') || '').trim() === name);
   if (el) { el.click(); return true; }
   return false;
 }
@@ -236,6 +300,14 @@ class FeigeBridge:
         self._empty_cycles = 0       # 连续「找不到工作台 UI」的周期数（自愈用）
         self._last_recover_ts = 0.0  # 上次自愈时间，避免频繁重开页面
         self._last_stats = {}        # 最近一次轮询概况（心跳日志用）
+        # 上次运行的渲染快照落盘位置：重启后据此判断「哪些是真新消息」，
+        # 否则停服期间买家发的消息会被预热当成历史一并吞掉。
+        self.state_path = default_state_path()
+        self._state_loaded = False   # 是否已尝试从磁盘恢复快照
+        self._restored_state = False  # 是否真的恢复出了上次运行的快照
+        self._state_dirty = False    # 快照有变化、待落盘
+        self._last_save_ts = 0.0
+        self._prime_settle_seconds = 0.8  # 预热时等渲染稳定的单次间隔
 
     # ---------- 生命周期 ----------
     def start(self, headless=False):
@@ -254,10 +326,91 @@ class FeigeBridge:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=10)
+        # 停服前把快照落盘，下次启动才分得清「停服期间的新消息」和「历史」
+        self._save_state(force=True)
 
     @property
     def is_ready(self):
         return self._ready.is_set() and not self._stop.is_set()
+
+    # ---------- 快照持久化 ----------
+    def _save_state(self, force=False):
+        """把当前渲染快照写入磁盘，供下次启动判断新消息。
+
+        只在快照有变化时落盘，且最多每 5 秒一次，避免每轮轮询都写文件。
+        """
+        if self.state_path is None:
+            return
+        # 空快照不写盘：它不含任何信息，却会把上次运行留下的有效快照覆盖掉
+        # （例如启动后未登录就退出），下次启动就只能退回"首次运行"了。
+        if not self._seen:
+            return
+        if not force and not self._state_dirty:
+            return
+        if not force and time.time() - self._last_save_ts < 5.0:
+            return
+        payload = {
+            "saved_at": time.time(),
+            "seen": {k: [list(item) for item in v] for k, v in self._seen.items()},
+        }
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+            # 原子替换：中途崩溃也不会留下半个文件
+            os.replace(tmp, self.state_path)
+            self._state_dirty = False
+            self._last_save_ts = time.time()
+        except Exception as e:
+            self.log.warning("快照落盘失败: %s", repr(e))
+
+    def _load_state(self):
+        """从磁盘恢复上次运行的渲染快照。
+
+        恢复失败/文件缺失/内容过期都按「首次运行」处理（self._seen 保持空），
+        由 _prime_seen 走保守路径。绝不能让加载失败阻断启动。
+        """
+        if self._state_loaded:
+            return
+        self._state_loaded = True
+        if self.state_path is None or not self.state_path.exists():
+            return
+        try:
+            payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            self.log.warning("快照读取失败，按首次运行处理: %s", repr(e))
+            return
+        if not isinstance(payload, dict):
+            return
+        saved_at = float(payload.get("saved_at") or 0)
+        if time.time() - saved_at > STATE_MAX_AGE_SECONDS:
+            self.log.info(
+                "上次快照已过期（%.1f 小时前），按首次运行处理",
+                (time.time() - saved_at) / 3600.0,
+            )
+            return
+        raw = payload.get("seen") or {}
+        if not isinstance(raw, dict):
+            return
+        restored = {}
+        for title, items in raw.items():
+            if not isinstance(title, str) or not isinstance(items, list):
+                continue
+            pairs = []
+            for item in items:
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    pairs.append((str(item[0]), str(item[1])))
+            if pairs:
+                restored[title] = pairs
+        if restored:
+            self._seen = restored
+            self._restored_state = True
+            self.log.info(
+                "已恢复上次运行的聊天快照: %d 个会话（据此判断重启期间的新消息）",
+                len(restored),
+            )
 
     # ---------- 对外事件/命令 ----------
     def get_event(self, timeout=1.0):
@@ -318,8 +471,12 @@ class FeigeBridge:
                 else:
                     self.log.error("未进入飞鸽工作台（可能未登录或页面异常），请检查浏览器窗口")
                     self._ready.set()  # 仍然标记 ready，让上层知道已启动但可能未登录
-                # 预热：把当前已显示的买家消息标记为已见，避免启动时追发历史消息
+                # 预热：先恢复上次运行的快照，再按增量决定哪些是重启期间的新消息。
+                # 绝不能无条件把当前屏幕上的气泡全标成已见——启动窗口实测
+                # 8~264 秒，买家在这期间发的消息会和历史一起被吞掉，
+                # 表现就是「重启后第一条消息总是不回复」。
                 try:
+                    self._load_state()
                     self._prime_seen(page)
                 except Exception as e:
                     self.log.warning("预热失败: %s", repr(e))
@@ -357,6 +514,9 @@ class FeigeBridge:
                 self._receive_cycle(page)
             except Exception as e:
                 self.log.error("receive_cycle 异常: %s", repr(e))
+            # 3. 快照落盘：程序被强杀/断电时也不会丢掉「已经处理到哪」，
+            #    下次启动照样能分出重启期间的新消息（有变化才写，最多 5 秒一次）
+            self._save_state()
             # 3. 心跳日志：没有日志的「静默失效」最难排查，定期输出轮询概况
             self._cycles += 1
             if self._cycles % 30 == 0:
@@ -470,6 +630,9 @@ class FeigeBridge:
         飞鸽聊天区是虚拟列表，新消息进入、旧消息滚出时同名文本的计数不变，
         按计数去重会把买家连发的重复消息（如两条「你好」）吞掉。
         """
+        # 幂等：确保上次运行的快照已恢复。预热是决定「哪些算历史」的唯一
+        # 时机，快照没加载就等于首次运行，重启期间的消息会被一并吞掉。
+        self._load_state()
         # 工作台首屏为异步渲染，刚就绪时列表可能还是空的；
         # 若不等待就预热，历史消息会在首个轮询周期被当成新消息刷屏回复。
         convs = list(convs) if convs else []
@@ -488,10 +651,16 @@ class FeigeBridge:
             self.log.warning("预热暂未发现会话（列表未加载或确无会话），延后到轮询中预热")
             return
         for c in convs:
+            if not _is_valid_conv_title(c.get("title")):
+                continue
             try:
-                page.evaluate(JS_CLICK_CONV, c["title"])
+                clicked = page.evaluate(JS_CLICK_CONV, c["title"])
             except Exception as e:
                 self.log.warning("预热点击会话 %s 失败: %s", c["title"], repr(e))
+                continue
+            if not clicked:
+                # 没切过去就读聊天区，读到的是上一个会话的内容，会被错误归属
+                self.log.warning("预热点击会话失败（未找到），跳过: %s", c["title"])
                 continue
             # 等聊天区渲染稳定再读取：飞鸽历史消息是分批懒加载的，
             # 首次非空时往往只渲染了尾部几条；若就此标记，几秒后
@@ -499,7 +668,7 @@ class FeigeBridge:
             msgs = []
             prev_len = -1
             for _ in range(6):
-                time.sleep(0.8)
+                time.sleep(self._prime_settle_seconds)
                 try:
                     msgs = page.evaluate(JS_READ_CHAT) or []
                 except Exception:
@@ -507,14 +676,50 @@ class FeigeBridge:
                 if msgs and len(msgs) == prev_len:
                     break
                 prev_len = len(msgs)
-            counts = self._seen.setdefault(c["title"], [])
-            del counts[:]
-            for m in msgs:
-                counts.append((m["from"], m["text"]))
-            self.log.info(
-                "预热会话 %s: 已标记 %d 条历史消息",
-                c["title"], sum(1 for f, _ in counts if f == "buyer"),
-            )
+            cur = [(m["from"], m["text"]) for m in msgs]
+            if not cur:
+                continue
+            # 已有快照（上次运行留下的）时走增量比对：停服期间买家发的新消息
+            # 会出现在这里的 cur 里，必须照常回复，不能当历史吞掉。
+            # 只有从未运行过（快照为空）时才走「全部按历史处理」的保守路径。
+            prev = self._seen.get(c["title"])
+            if prev:
+                new_items = self._diff_snapshot(prev, cur, c["title"])
+                self._seen[c["title"]] = cur
+                emitted = self._emit_items(c["title"], new_items)
+                self.log.info(
+                    "预热会话 %s: 沿用上次快照，历史 %d 条，重启期间新增 %d 条买家消息"
+                    "（已派发 %d 条）",
+                    c["title"], sum(1 for f, _ in cur if f == "buyer"),
+                    sum(1 for f, _ in new_items if f == "buyer"), emitted,
+                )
+            elif self._restored_state:
+                # 恢复了上次快照，但这是快照里没有的**新会话**：说明买家在
+                # 停服/启动窗口里新开了一个会话。整段都是新消息，照常回复；
+                # 只在首次运行（完全没有历史参照）时才走下面的保守路径。
+                self._seen[c["title"]] = cur
+                emitted = self._emit_items(c["title"], cur)
+                self.log.info(
+                    "预热会话 %s: 快照中无此会话（重启期间新开），派发 %d 条买家消息",
+                    c["title"], emitted,
+                )
+            else:
+                self._seen[c["title"]] = cur
+                # 首次运行（无历史参照）不能一律当历史：会话列表的未读角标
+                # 说明买家此刻就在等回复。此时至少补最后一条买家消息，
+                # 否则买家刚发的求助会被整段历史一起吞掉（现场：重启后
+                # 买家发「你好」，日志只有"已标记 3 条历史消息"，再无下文）。
+                waiting = int(c.get("unread") or 0) > 0
+                buyer_items = [item for item in cur if item[0] == "buyer"]
+                new_items = buyer_items[-1:] if (waiting and buyer_items) else []
+                emitted = self._emit_items(c["title"], new_items)
+                self.log.info(
+                    "预热会话 %s: 首次运行，已标记 %d 条历史消息%s",
+                    c["title"], sum(1 for f, _ in cur if f == "buyer"),
+                    "；有未读（买家在等），补派发最后 1 条" if emitted else "",
+                )
+        self._state_dirty = True
+        self._save_state(force=True)
 
     def _receive_cycle(self, page):
         try:
@@ -550,7 +755,14 @@ class FeigeBridge:
             self._active_title = page.evaluate(JS_ACTIVE_TITLE)
         except Exception:
             self._active_title = None
+        if not _is_valid_conv_title(self._active_title):
+            self._active_title = None
         self._last_stats["active"] = self._active_title
+        convs = [c for c in convs if _is_valid_conv_title(c.get("title"))]
+        # 一个周期内同一会话只读一次：切过去读一遍、再按「活动会话」读一遍，
+        # 读的是同一块聊天区，第二遍拿到的增量只会是这两次读取之间渲染出来的
+        # 内容，白白多一轮 AI 调用（也是「同一句话回两遍」的成因之一）。
+        read_titles = set()
         # 优先切到有未读的会话（跳过正在处理的）
         for c in convs:
             if c["unread"] > 0 and c["title"] != self._active_title:
@@ -565,11 +777,13 @@ class FeigeBridge:
                     self.log.warning("点击会话失败，跳过: %s", c["title"])
                     continue
                 time.sleep(1.0)
+                read_titles.add(c["title"])
                 self._read_and_emit(page, c["title"])
         # 读当前活动会话：标题必须能对上可见会话列表，防止
         # 角标等 UI 元素产生的幽灵标题把聊天区内容错误归属
         conv_titles = {c["title"] for c in convs if c.get("title")}
-        if self._active_title and self._active_title in conv_titles:
+        if self._active_title and self._active_title in conv_titles \
+                and self._active_title not in read_titles:
             self._read_and_emit(page, self._active_title)
         self._empty_cycles = 0
 
@@ -582,22 +796,27 @@ class FeigeBridge:
         prev = self._seen.get(title)
         cur = [(m["from"], m["text"]) for m in msgs]
         self._last_stats["buyer_msgs"] = sum(1 for f, _ in cur if f == "buyer")
+        if not cur:
+            # 渲染空转（切会话瞬间、懒加载还没填充）不能覆盖已有快照：
+            # 一旦把快照写成 []，下一个周期整段历史都会被当成新消息刷一遍。
+            self.log.debug("会话 %s 本次读到空聊天区，保留原快照", title)
+            return
         if prev is None:
             # 首次出现的新会话：只回应最后一条买家消息，避免把历史记录整段刷一遍
             self._seen[title] = cur
+            self._state_dirty = True
             buyer_items = [item for item in cur if item[0] == "buyer"]
             new_items = buyer_items[-1:]
         else:
-            # 旧快照后缀与新快照前缀做最大重叠匹配，重叠之后即新消息。
-            # 这样列表滚动导致旧气泡被移除时，重复文本的新消息也不会被吞掉。
-            limit = min(len(prev), len(cur))
-            overlap = 0
-            for size in range(limit, 0, -1):
-                if prev[len(prev) - size:] == cur[:size]:
-                    overlap = size
-                    break
-            new_items = cur[overlap:]
+            new_items = self._diff_snapshot(prev, cur, title)
+            if cur != prev:
+                self._state_dirty = True
             self._seen[title] = cur
+        self._emit_items(title, new_items)
+
+    def _emit_items(self, title, new_items):
+        """把新气泡转成事件入队，返回真正派发的买家消息条数。"""
+        emitted = 0
         for offset, (who, text) in enumerate(new_items):
             if who != "buyer":
                 continue
@@ -612,6 +831,62 @@ class FeigeBridge:
             }
             self.log.info("新买家消息 [%s]: %s", title, text)
             self._event_q.put(ev)
+            emitted += 1
+        return emitted
+
+    def _diff_snapshot(self, prev, cur, title):
+        """算出 cur 相对 prev 真正新增的气泡。
+
+        飞鸽聊天区是虚拟列表，同一个会话的渲染快照会以四种方式变化：
+          A) 正常追加 / 顶部旧气泡滚出：prev 的一段后缀就是 cur 的开头；
+          B) 更早的历史被懒加载补进来：cur 以 prev 结尾（纯重渲染，无新消息）；
+          C) 补进更早历史且有新消息：cur = 更早历史 + prev + 新消息；
+          D) 整块重载（回会话 / 页面刷新）：cur 与 prev 毫无共同内容。
+
+        原来只做 A 一种重叠匹配，遇到 B/C 时重叠为 0，把整段历史当成新消息：
+        现场就是买家什么都没发，桥在一个周期里连报 6 条历史「新买家消息」，
+        AI 于是把已经回过的内容原样又回了一遍。
+
+        四种情况都不产出事件之外的情况一律不派发：宁可漏掉一条极端情况下的
+        真新消息，也不能拿历史去刷买家的屏。
+        """
+        if not cur:
+            return []
+        if not prev:
+            return cur
+
+        # A) 后缀/前缀重叠：追加与顶部滚出都走这条（也保住「连发两条相同文本」）
+        limit = min(len(prev), len(cur))
+        overlap = 0
+        for size in range(limit, 0, -1):
+            if prev[len(prev) - size:] == cur[:size]:
+                overlap = size
+                break
+        if overlap:
+            return cur[overlap:]
+
+        # B) cur 完整地以 prev 结尾：历史补全/重渲染，没有新消息
+        if len(cur) >= len(prev) and cur[len(cur) - len(prev):] == prev:
+            self.log.debug(
+                "会话 %s 重渲染（补进 %d 条更早历史），无新消息",
+                title, len(cur) - len(prev),
+            )
+            return []
+
+        # C) prev 作为整块出现在 cur 中间，其后的内容才是新增
+        for size in range(min(len(prev), 8), 0, -1):
+            anchor = prev[:size]
+            for i in range(len(cur) - size, -1, -1):
+                if cur[i:i + size] != anchor:
+                    continue
+                if cur[i:i + len(prev)] == prev:
+                    return cur[i + len(prev):]
+        # D) 整块重载：没有可信锚点，本周期不回复
+        self.log.warning(
+            "会话 %s 聊天区整块重载（%d 条 -> %d 条），无共同锚点，本次不产生回复事件",
+            title, len(prev), len(cur),
+        )
+        return []
 
     # ---------- 发送 ----------
     def _do_send_text(self, page, session, text):

@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from Agent.CustomerAgent.custom.tool_decorator import agent_tool
 from Channel.pinduoduo.utils.API.product_manager import ProductManager as PddProductManager
 from Channel.douyin.utils.API.product_manager import ProductManager as DouyinProductManager
+from utils.knowledge_sanitizer import sanitize_knowledge_text
 from utils.logger_loguru import get_logger
 
 logger = get_logger("GetProductListTool")
@@ -93,7 +94,9 @@ def _format_products_output(products, total, page):
     """格式化商品列表输出"""
 
     def _safe_text(value, limit=240):
-        text = str(value or "")
+        # 先脱敏再截断：反过来会把「（划线价 ¥69.90）」切成半截括号，
+        # 术语识别不到，等于没过滤。理由见 utils/knowledge_sanitizer。
+        text = sanitize_knowledge_text(value)
         text = "".join(ch if ord(ch) >= 32 else " " for ch in text)
         return (
             text.replace("<", "＜")

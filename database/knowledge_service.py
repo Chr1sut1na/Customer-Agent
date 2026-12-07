@@ -20,6 +20,7 @@ from database.models import (
     Shop,
 )
 from database.db_manager import db_manager
+from utils.knowledge_sanitizer import sanitize_knowledge_text
 
 logger = get_logger("KnowledgeService")
 
@@ -767,6 +768,14 @@ class KnowledgeService:
             )
             return text.replace("<", "＜").replace(">", "＞")[:limit]
 
+        def _guest_text(value: Any, limit: int) -> str:
+            """面向买家的清洗：脱敏后再做不可信数据包装。
+
+            顺序不能反：先脱敏再截断。反过来的话「（划线价 ¥69.90）」正好被
+            截断在括号中间，脱敏正则认不出这个残形，术语就漏给模型了。
+            """
+            return _clean_untrusted(sanitize_knowledge_text(value), limit)
+
         products = result.get("product_knowledge", [])
         if products:
             output_parts.append("【产品知识】")
@@ -777,10 +786,10 @@ class KnowledgeService:
                     f"(ID: {p.goods_id})"
                 )
                 if p.price:
-                    info.append(f"  价格: {_clean_untrusted(p.price, 100)}")
+                    info.append(f"  价格: {_guest_text(p.price, 100)}")
                 if p.extracted_content:
                     # 截断避免太长
-                    content = _clean_untrusted(p.extracted_content, 500)
+                    content = _guest_text(p.extracted_content, 500)
                     info.append(f"  {content}")
                 output_parts.append("\n".join(info))
                 output_parts.append("")
@@ -791,7 +800,7 @@ class KnowledgeService:
             for i, cs in enumerate(cs_list, 1):
                 info = []
                 info.append(f"{i}. {_clean_untrusted(cs.title, 200)}")
-                content = _clean_untrusted(cs.content, 300)
+                content = _guest_text(cs.content, 300)
                 info.append(f"  {content}")
                 output_parts.append("\n".join(info))
                 output_parts.append("")
@@ -801,7 +810,7 @@ class KnowledgeService:
             output_parts.append("【文档知识】")
             for i, item in enumerate(document_list, 1):
                 title = _clean_untrusted(getattr(item, "title", "文档片段"), 100)
-                content = _clean_untrusted(getattr(item, "content", ""), 400)
+                content = _guest_text(getattr(item, "content", ""), 400)
                 output_parts.append(f"{i}. {title}\n  {content}")
                 output_parts.append("")
 
