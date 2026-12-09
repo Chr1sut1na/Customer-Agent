@@ -94,11 +94,143 @@ class IndexService:
             return True
 
     def refresh(self) -> None:
-        """配置变更后重新读取 embedding 与向量库。"""
-        with self._components_lock:
-            self._components_ready = False
-            self._embedding = None
-            self._store = None
+        """配置变更后重新读取 embedding 与向量库。
+
+        同时持有索引锁：重建线程可能正持有旧的 ``self._embedding``，只清空
+        组件会让它在半途读到 None 并抛 AttributeError。
+        """
+        with self._index_lock:
+            with self._components_lock:
+                self._components_ready = False
+                self._embedding = None
+                self._store = None
+
+    # ---------------- 状态与全量重建 ----------------
+
+    def current_model(self) -> str:
+        """返回当前生效的 embedding 模型名；未启用时为空串。"""
+        if not self._ensure_components():
+            return ""
+        return str(self._embedding.model_name or "")
+
+    def status(self) -> Dict[str, Any]:
+        """汇总索引健康度，供设置页展示。不抛异常，失败信息放在字段里。"""
+        result: Dict[str, Any] = {
+            "enabled": False,
+            "model_name": "",
+            "dim": 0,
+            "backend": "",
+            "store_ok": False,
+            "store_error": "",
+            "chunk_total": 0,
+            "chunk_stale": 0,
+            "chunk_unknown": 0,
+            "shop_count": 0,
+            "error": "",
+        }
+        try:
+            if not self._ensure_components():
+                result["error"] = "向量检索未启用或参数不完整"
+                return result
+
+            embedding = self._embedding
+            result["enabled"] = True
+            result["model_name"] = str(embedding.model_name or "")
+            result["dim"] = int(embedding.dim or 0)
+            result["backend"] = "chroma" if self._store is not None else "numpy"
+            if self._store is not None:
+                result["store_ok"] = True
+            elif (config.get("embedding.vector_backend", "auto") or "auto").lower() == "chroma":
+                result["store_error"] = "指定了 chroma 后端但向量库不可用"
+
+            with db_manager.Session() as session:
+                rows = session.execute(
+                    select(
+                        KnowledgeChunk.shop_id,
+                        KnowledgeChunk.embedding_model,
+                        KnowledgeChunk.embedding_dim,
+                    ).where(KnowledgeChunk.embedding.is_not(None))
+                ).all()
+
+            shops = set()
+            for shop_id, model_name, dim in rows:
+                shops.add(shop_id)
+                if not model_name:
+                    result["chunk_unknown"] += 1
+                elif self._row_is_stale(model_name, dim, embedding):
+                    result["chunk_stale"] += 1
+            result["chunk_total"] = len(rows)
+            result["shop_count"] = len(shops)
+        except Exception as exc:
+            result["error"] = f"{type(exc).__name__}: {exc}"
+            logger.warning(f"读取索引状态失败: {type(exc).__name__}: {exc}")
+        return result
+
+    @staticmethod
+    def _row_is_stale(
+        model_name: Optional[str],
+        dim: Optional[int],
+        embedding: "EmbeddingClient",
+    ) -> bool:
+        """判断某条向量是否由「另一个模型/维度」生成，不能与当前查询向量比较。"""
+        if not model_name:
+            return False  # 旧数据未记录模型，无法证明过期，保留可用性
+        if model_name != embedding.model_name:
+            return True
+        current_dim = int(embedding.dim or 0)
+        if current_dim and dim and int(dim) != current_dim:
+            return True
+        return False
+
+    def rebuild_all(self, progress=None) -> Dict[str, Any]:
+        """重建所有存在知识的店铺索引，供换模型后一键修复。
+
+        ``progress`` 可选回调 ``(done, total, shop_id)``，用于界面进度展示。
+        """
+        summary: Dict[str, Any] = {
+            "shops": 0,
+            "ok": 0,
+            "failed": 0,
+            "chunks": 0,
+            "error": "",
+        }
+        if not self._ensure_components():
+            summary["error"] = "向量检索未启用或参数不完整"
+            return summary
+
+        try:
+            with db_manager.Session() as session:
+                product_shops = set(session.scalars(select(ProductKnowledge.shop_id).distinct()))
+                service_shops = set(
+                    session.scalars(select(CustomerServiceKnowledge.shop_id).distinct())
+                )
+                chunk_shops = set(
+                    session.scalars(select(KnowledgeChunk.shop_id).distinct())
+                )
+            shop_ids = sorted(product_shops | service_shops | chunk_shops)
+        except Exception as exc:
+            summary["error"] = f"{type(exc).__name__}: {exc}"
+            logger.warning(f"枚举待重建店铺失败: {summary['error']}")
+            return summary
+
+        summary["shops"] = len(shop_ids)
+        for index, shop_id in enumerate(shop_ids, start=1):
+            try:
+                count = self.rebuild_shop(shop_id)
+                summary["chunks"] += int(count or 0)
+                summary["ok"] += 1
+            except Exception as exc:
+                summary["failed"] += 1
+                logger.warning(
+                    f"店铺索引重建失败: shop_id={shop_id}, "
+                    f"error_type={type(exc).__name__}, error={exc}"
+                )
+            if progress is not None:
+                try:
+                    progress(index, len(shop_ids), shop_id)
+                except Exception:
+                    pass
+        return summary
 
     # ---------------- 后台任务 ----------------
 
@@ -418,6 +550,9 @@ class IndexService:
             row = by_uid.get(hit["uid"])
             if row is None:
                 continue
+            # 换模型后旧向量仍在库里，与当前查询向量不可比，必须丢弃。
+            if self._row_is_stale(row.embedding_model, row.embedding_dim, self._embedding):
+                continue
             results.append(
                 {
                     "uid": row.uid,
@@ -447,6 +582,12 @@ class IndexService:
                     )
                 )
             )
+        # 换模型后旧向量与当前查询向量不可比，先剔除再算余弦，避免整批失效。
+        rows = [
+            row
+            for row in rows
+            if not self._row_is_stale(row.embedding_model, row.embedding_dim, self._embedding)
+        ]
         if not rows:
             return []
 
@@ -688,4 +829,14 @@ def get_index_service() -> IndexService:
     with _index_lock:
         if _index_service is None:
             _index_service = IndexService()
+        return _index_service
+
+
+def peek_index_service() -> Optional[IndexService]:
+    """返回已存在的索引服务实例，不触发创建。
+
+    设置页用它判断「是否需要通知正在运行的服务刷新配置」，避免仅仅打开
+    设置页就把 Chroma 客户端拉起来。
+    """
+    with _index_lock:
         return _index_service

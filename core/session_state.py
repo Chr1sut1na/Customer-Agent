@@ -91,6 +91,24 @@ class SessionState:
             self._handoffs.pop(session_key, None)
         self._delete_marker(session_key)
 
+    def safe_is_handoff(self, session_key: str) -> bool:
+        """供消息链路使用的容错查询：任何异常都按"未转人工"处理。
+
+        ``is_handoff`` 在内存未命中时会查数据库，数据库不可用会抛异常。
+        消息派发路径不能因此整条中断——宁可让 AI 回一句，也不能因为查标记
+        失败而丢掉买家的消息。
+        """
+        if not session_key:
+            return False
+        try:
+            return self.is_handoff(session_key)
+        except Exception as exc:
+            self._logger.warning(
+                f"查询转人工标记失败，按未转人工继续: "
+                f"session_key={session_key}, error_type={type(exc).__name__}"
+            )
+            return False
+
     # ==================== 数据库持久化辅助方法 ====================
 
     def _get_db(self):

@@ -73,12 +73,64 @@ class EmbeddingConfig(BaseModel):
     model_name: str = Field(default="", description="embedding 模型名称")
     api_key: str = Field(default="", description="API密钥；留空时复用 llm.api_key")
     api_base: str = Field(default="", description="API地址；留空时复用 llm.api_base")
+    allow_local_endpoint: bool = Field(
+        default=False,
+        description="允许 http 与本地/私有网络的 Base URL",
+    )
     dim: int = Field(default=0, description="向量维度，0 表示按首次返回自动记录")
     batch_size: int = Field(default=32, description="离线建库时每批文本数量")
     query_timeout: float = Field(default=1.5, description="在线查询超时（秒）")
     build_timeout: float = Field(default=60.0, description="离线建库单批超时（秒）")
     top_k: int = Field(default=5, description="向量召回数量")
     min_score: float = Field(default=0.35, description="最低余弦相似度")
+
+    @field_validator("vector_backend")
+    @classmethod
+    def validate_vector_backend(cls, v: str) -> str:
+        value = str(v or "auto").strip().lower()
+        if value not in {"auto", "chroma", "numpy"}:
+            raise ValueError("向量库后端必须为 auto、chroma 或 numpy")
+        return value
+
+    @field_validator("dim")
+    @classmethod
+    def validate_dim(cls, v: int) -> int:
+        value = int(v)
+        if value < 0:
+            raise ValueError("向量维度不能为负数，0 表示自动识别")
+        return value
+
+    @field_validator("batch_size")
+    @classmethod
+    def validate_batch_size(cls, v: int) -> int:
+        value = int(v)
+        if value < 1:
+            raise ValueError("批大小必须大于 0")
+        return value
+
+    @field_validator("top_k")
+    @classmethod
+    def validate_top_k(cls, v: int) -> int:
+        value = int(v)
+        if value < 1:
+            raise ValueError("召回数量必须大于 0")
+        return value
+
+    @field_validator("min_score")
+    @classmethod
+    def validate_min_score(cls, v: float) -> float:
+        value = float(v)
+        if not 0.0 <= value <= 1.0:
+            raise ValueError("最低相似度必须位于 0 到 1 之间")
+        return value
+
+    @field_validator("query_timeout", "build_timeout")
+    @classmethod
+    def validate_timeout(cls, v: float) -> float:
+        value = float(v)
+        if value <= 0:
+            raise ValueError("超时必须大于 0 秒")
+        return value
 
 
 class BusinessHoursConfig(BaseModel):
@@ -147,6 +199,7 @@ config_base = {
         "model_name": "",
         "api_key": "",
         "api_base": "",
+        "allow_local_endpoint": False,
         "dim": 0,
         "batch_size": 32,
         "query_timeout": 1.5,

@@ -52,11 +52,48 @@ class AIReplyHandler(BaseHandler):
     def can_handle(self, context: Context) -> bool:
         """检查是否可以处理该消息"""
         # 支持多种消息类型
-        return context.type in self.auto_reply_types
+        if context.type not in self.auto_reply_types:
+            return False
+        # 已转人工的会话必须静默：人工客服接手后 AI 继续抢答会直接打架。
+        return not self._is_handoff(context)
+
+    def _is_handoff(self, context: Context) -> bool:
+        """判断该会话是否处于转人工静默期。
+
+        标记由渠道层写入（抖音的两处 mark_handoff），这里负责消费。
+        key 必须用 ``make_context_handoff_key`` 推导，与写入侧保持同一规则，
+        否则标记等于没打。查询失败按未转人工处理，不能因此吞掉买家消息。
+        """
+        try:
+            from bridge.context import make_context_handoff_key
+            from core.session_state import SessionState
+
+            session_key = make_context_handoff_key(context)
+            if not session_key:
+                return False
+            if SessionState().safe_is_handoff(session_key):
+                self.logger.info(
+                    f"会话处于转人工静默期，跳过 AI 回复: "
+                    f"session_key={session_key}, type={context.type}"
+                )
+                return True
+            return False
+        except Exception as exc:
+            self.logger.warning(
+                f"转人工状态检查失败，按未转人工继续: "
+                f"error_type={type(exc).__name__}"
+            )
+            return False
 
     async def handle(self, context: Context, metadata: Dict[str, Any]) -> bool:
         """处理AI回复"""
         try:
+            # 防御性复检：消费者会先调 can_handle，但 handle 也可能被直接调用
+            # （测试、脚本、其它调用方）。转人工静默期必须在这里也拦住，
+            # 否则一次误用就会让 AI 抢在人工客服前面回复。
+            if self._is_handoff(context):
+                return True  # 已按预期静默，视为处理完成，不再降级到备用回复
+
             # 1. 预处理消息
             processed_content = self.preprocessor.process(context.content, context.type)
 

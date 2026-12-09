@@ -197,6 +197,26 @@ def make_handoff_key(
     )
 
 
+def make_context_handoff_key(context: Optional[Context]) -> str:
+    """Build the handoff key for a message's own conversation.
+
+    标记侧（抖音的 ``_handle_human_agent_reply`` / ``_mark_handoff_by_merchant``）
+    用 ``make_handoff_key(channel, shop_id, conv_id)`` 写入，检查侧必须用完全
+    相同的三段推导，否则标记等于没打。``from_uid`` 在派发链路上就是 conv_id
+    （抖音），拼多多则是买家 uid，两者都按同一规则取用。
+
+    缺少身份字段时返回空串，调用方据此跳过检查而不是猜一个 key。
+    """
+    if context is None:
+        return ""
+    channel = getattr(context, "channel_type", None)
+    shop_id = _context_value(context, "shop_id", "")
+    from_uid = _context_value(context, "from_uid", "")
+    if not shop_id or not from_uid:
+        return ""
+    return make_handoff_key(channel, shop_id, from_uid)
+
+
 def make_conversation_key(context: Optional[Context], customer_uid: Optional[str] = None) -> str:
     """Build an identity-safe conversation key.
 
