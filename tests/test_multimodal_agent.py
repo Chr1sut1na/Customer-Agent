@@ -225,7 +225,11 @@ class MessageBuilderMultimodalTest(unittest.TestCase):
 
     def test_text_only_request_shape_is_unchanged(self):
         messages = self.builder.build_messages("你好", [], {})
-        self.assertEqual(messages[-1], {"role": "user", "content": "你好"})
+        # 当前消息带【当前买家消息】标记：与历史里"仅供参考"包装区分开，
+        # 模型只回复这一条（防续写历史转人工模式）。
+        self.assertEqual(
+            messages[-1], {"role": "user", "content": "【当前买家消息】\n你好"}
+        )
 
     def test_current_turn_image_becomes_content_blocks(self):
         messages = self.builder.build_messages(
@@ -233,7 +237,10 @@ class MessageBuilderMultimodalTest(unittest.TestCase):
         )
         content = messages[-1]["content"]
         self.assertIsInstance(content, list)
-        self.assertEqual(content[0], {"type": "text", "text": f"[图片] {PDD_IMAGE}"})
+        self.assertEqual(
+            content[0],
+            {"type": "text", "text": f"【当前买家消息】\n[图片] {PDD_IMAGE}"},
+        )
         self.assertEqual(image_urls_in(messages[-1]), [PDD_IMAGE])
 
     def test_history_image_is_restored(self):

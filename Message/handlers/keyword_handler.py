@@ -4,7 +4,7 @@
 import asyncio
 from datetime import datetime, time
 from typing import Dict, Any
-from bridge.context import Context, ContextType
+from bridge.context import Context, ContextType, ChannelType
 from .base import BaseHandler
 from database.db_manager import db_manager
 from utils.logger_loguru import get_logger
@@ -111,8 +111,27 @@ class KeywordDetectionHandler(BaseHandler):
                         self.logger.error("会话转接失败")
                 else:
                     self.logger.warning("没有其他可用的客服进行转接")
-                    await asyncio.to_thread(sender.send_text, shop_id, user_id, from_uid, "抱歉，当前没有其他客服在线，请您稍后再试。")
+                    if context.channel_type != ChannelType.DOUYIN:
+                        await asyncio.to_thread(sender.send_text, shop_id, user_id, from_uid, "抱歉，当前没有其他客服在线，请您稍后再试。")
             
+            # 抖音转接协议未逆向、真实转接必然失败：关键词命中后直接
+            # 静默转人工（触发飞书提醒）并用固定话术回复，不再交给 AI，
+            # 避免 LLM 幻觉接管"转人工"语义。
+            if context.channel_type == ChannelType.DOUYIN:
+                from bridge.context import make_handoff_key
+                from core.session_state import SessionState
+                SessionState().mark_handoff(
+                    make_handoff_key(ChannelType.DOUYIN, shop_id, from_uid)
+                )
+                await asyncio.to_thread(
+                    sender.send_text, shop_id, user_id, from_uid,
+                    "已为您转接人工客服，请稍候～"
+                )
+                self.logger.info(
+                    f"关键词触发静默转人工（已通知人工）: shop_id={shop_id}, from_uid={from_uid}"
+                )
+                return True
+
             return False
             
         except Exception as e:

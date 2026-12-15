@@ -684,6 +684,16 @@ class FeigeBridge:
             # 只有从未运行过（快照为空）时才走「全部按历史处理」的保守路径。
             prev = self._seen.get(c["title"])
             if prev:
+                if self._is_stale_window(cur, prev):
+                    # 预热时懒加载未渲染完：cur 尾部滞后于快照且无新消息。
+                    # 必须保留原快照，否则渲染完成后的轮询周期会把快照尾部
+                    # 之后的消息当成新消息重派（现场：重启后买家什么都没发，
+                    # 旧"转人工"被重派，触发误转人工回复）。
+                    self.log.info(
+                        "预热会话 %s: 渲染未跟上快照（%d/%d 条），保留原快照",
+                        c["title"], len(cur), len(prev),
+                    )
+                    continue
                 new_items = self._diff_snapshot(prev, cur, c["title"])
                 self._seen[c["title"]] = cur
                 emitted = self._emit_items(c["title"], new_items)
@@ -808,6 +818,14 @@ class FeigeBridge:
             buyer_items = [item for item in cur if item[0] == "buyer"]
             new_items = buyer_items[-1:]
         else:
+            if self._is_stale_window(cur, prev):
+                # 轮询中渲染窗口回退（懒加载/滚动）：cur 里没有任何新消息，
+                # 保留原快照，避免下个周期把快照尾部之后的旧消息重派一遍。
+                self.log.debug(
+                    "会话 %s 渲染窗口滞后于快照（%d/%d 条），保留原快照",
+                    title, len(cur), len(prev),
+                )
+                return
             new_items = self._diff_snapshot(prev, cur, title)
             if cur != prev:
                 self._state_dirty = True
@@ -887,6 +905,20 @@ class FeigeBridge:
             title, len(prev), len(cur),
         )
         return []
+
+    def _is_stale_window(self, cur, prev):
+        """本次读到的渲染窗口是否滞后于已知快照（不含任何新消息）。
+
+        飞鸽聊天区是虚拟列表：预热/轮询早期懒加载未完成时，读到的窗口
+        尾部可能是早已看过的旧消息，而快照里更新的消息还没渲染出来。
+        判定标准：cur 的最后一条已在快照中（没有新消息），且快照的
+        最后一条不在 cur 中（快照尾部还没渲染）。此时绝不能用 cur
+        覆盖快照，否则渲染完成后，快照尾部之后的消息会被 diff 当成
+        新消息重派（现场：重启后旧"转人工"被重派，触发误转人工回复）。
+        """
+        if not prev or not cur:
+            return False
+        return cur[-1] in prev and prev[-1] not in cur
 
     # ---------- 发送 ----------
     def _do_send_text(self, page, session, text):

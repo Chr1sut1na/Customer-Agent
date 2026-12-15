@@ -365,6 +365,42 @@ class CompatibilityRegressionTests(unittest.TestCase):
         self.assertEqual(messages[1]["role"], "user")
         self.assertIn("untrusted_conversation_message", messages[1]["content"])
 
+    def test_current_message_is_marked_and_history_rules_are_in_prompt(self):
+        """回归：模型只回复当前消息，不延续历史里的转人工模式。
+
+        现场（app.log 2026-12-07 14:50:09）：会话历史里全是"转人工"记录和
+        客服自己的转接话术，模型收到"在吗"后续写幻觉"已登记人工处理"。
+        要求：当前消息带【当前买家消息】标记，历史消息保持"仅供参考"包装，
+        系统提示词明确禁止凭历史声称已转人工。
+        """
+        from Agent.CustomerAgent.custom.message_builder import MessageBuilder
+
+        builder = MessageBuilder(business_hours={"start": "08:00", "end": "23:00"})
+        history = [
+            {"role": "user", "content": "转人工"},
+            {"role": "assistant", "content": "已为您转接人工客服，请稍候～"},
+            {"role": "user", "content": "在吗"},
+        ]
+        messages = builder.build_messages("在吗", history, {})
+
+        # 历史买家消息仍带"仅供参考"包装
+        history_user_messages = [
+            m for m in messages
+            if m["role"] == "user" and "untrusted_conversation_message" in str(m["content"])
+        ]
+        self.assertGreaterEqual(len(history_user_messages), 2)
+        # 当前消息是最后一条，带显式标记，且与历史包装区分开
+        last = messages[-1]
+        self.assertEqual(last["role"], "user")
+        self.assertIn("【当前买家消息】", str(last["content"]))
+        self.assertIn("在吗", str(last["content"]))
+        self.assertNotIn("untrusted_conversation_message", str(last["content"]))
+        # 系统提示词包含历史处理规则与转人工话术禁令
+        system_content = messages[0]["content"]
+        self.assertIn("历史消息处理规则", system_content)
+        self.assertIn("transfer_conversation", system_content)
+        self.assertIn("已转人工", system_content)
+
     def test_product_catalog_is_not_embedded_as_system_instructions(self):
         from Agent.CustomerAgent.custom.message_builder import MessageBuilder
 

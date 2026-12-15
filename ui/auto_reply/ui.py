@@ -1,6 +1,6 @@
 # 自动回复主界面模块
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtWidgets import QFrame, QWidget, QMessageBox
+from PyQt6.QtWidgets import QFrame, QWidget, QMessageBox, QApplication
 from PyQt6.QtGui import QFont
 from qfluentwidgets import (SubtitleLabel, CaptionLabel, PushButton, PrimaryPushButton,
                             ScrollArea, FluentIcon as FIF)
@@ -32,6 +32,12 @@ class AutoReplyUI(QFrame):
         self.sync_timer.timeout.connect(self._sync_auto_reply_status)
         self.sync_timer.start(10000)
 
+        # 待人工处理会话提醒：5 秒刷新一次面板
+        self._known_handoff_keys = None
+        self.handoff_timer = QTimer()
+        self.handoff_timer.timeout.connect(self._refresh_handoff_panel)
+        self.handoff_timer.start(5000)
+
     def closeEvent(self, event):
         """窗口关闭时清理定时器"""
         try:
@@ -39,6 +45,8 @@ class AutoReplyUI(QFrame):
                 self.stats_timer.stop()
             if hasattr(self, 'sync_timer'):
                 self.sync_timer.stop()
+            if hasattr(self, 'handoff_timer'):
+                self.handoff_timer.stop()
             event.accept()
         except Exception as e:
             self.logger.error(f"清理定时器失败: error_type={type(e).__name__}")
@@ -61,6 +69,7 @@ class AutoReplyUI(QFrame):
         main_layout.setSpacing(25)
 
         header_widget = self.createHeaderWidget()
+        handoff_widget = self.createHandoffPanel()
         content_widget = self.createContentWidget()
 
         self.refresh_btn.clicked.connect(self.reloadAccounts)
@@ -68,6 +77,7 @@ class AutoReplyUI(QFrame):
         self.stop_all_btn.clicked.connect(self.stopAllAutoReply)
 
         main_layout.addWidget(header_widget)
+        main_layout.addWidget(handoff_widget)
         main_layout.addWidget(content_widget, 1)
         self.setObjectName("自动回复")
 
@@ -117,6 +127,107 @@ class AutoReplyUI(QFrame):
         header_layout.addWidget(buttons_widget)
 
         return header_widget
+
+    def createHandoffPanel(self):
+        """创建待人工处理会话提醒面板（无标记时隐藏）"""
+        from PyQt6.QtWidgets import QVBoxLayout
+        self.handoff_frame = QFrame()
+        self.handoff_frame.setStyleSheet("""
+            QFrame#handoffFrame {
+                background-color: #fff1f0;
+                border: 1px solid #ffa39e;
+                border-radius: 8px;
+            }
+        """)
+        self.handoff_frame.setObjectName("handoffFrame")
+        layout = QVBoxLayout(self.handoff_frame)
+        layout.setContentsMargins(15, 10, 15, 10)
+        layout.setSpacing(8)
+
+        self.handoff_title = CaptionLabel("")
+        self.handoff_title.setStyleSheet("color: #cf1322; font-weight: bold;")
+        layout.addWidget(self.handoff_title)
+
+        self.handoff_rows_layout = QVBoxLayout()
+        self.handoff_rows_layout.setSpacing(4)
+        layout.addLayout(self.handoff_rows_layout)
+
+        self.handoff_frame.setVisible(False)
+        return self.handoff_frame
+
+    _CHANNEL_NAMES = {"douyin": "抖音", "pinduoduo": "拼多多", "taobao": "淘宝"}
+
+    def _refresh_handoff_panel(self):
+        """刷新待人工处理会话列表；发现新标记时响铃提醒"""
+        from PyQt6.QtWidgets import QHBoxLayout
+        try:
+            from core.session_state import SessionState
+            items = SessionState().active_handoffs()
+        except Exception as e:
+            self.logger.error(f"读取待人工处理会话失败: error_type={type(e).__name__}")
+            return
+
+        keys = {item["session_key"] for item in items}
+        # 首次加载只记录基线，不响铃（避免打开页面就连环响）
+        if self._known_handoff_keys is not None and (keys - self._known_handoff_keys):
+            QApplication.beep()
+        self._known_handoff_keys = keys
+
+        while self.handoff_rows_layout.count():
+            child = self.handoff_rows_layout.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+
+        if not items:
+            self.handoff_frame.setVisible(False)
+            return
+
+        self.handoff_title.setText(
+            f"待人工处理会话：{len(items)} 个（AI 已停止应答，请尽快人工接管）"
+        )
+        for item in items:
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(10)
+
+            channel_name = self._CHANNEL_NAMES.get(item["channel"], item["channel"])
+            remaining = item["remaining_seconds"]
+            hours, minutes = remaining // 3600, (remaining % 3600) // 60
+            remain_text = f"{hours}小时{minutes}分" if hours else f"{minutes}分"
+            label = CaptionLabel(
+                f"[{channel_name}] {item['shop_id']} · 会话 {item['uid']}"
+                f" · 静默剩余 {remain_text}"
+            )
+            row_layout.addWidget(label)
+            row_layout.addStretch()
+
+            done_btn = PushButton("已处理")
+            done_btn.setFixedHeight(28)
+            done_btn.clicked.connect(
+                lambda checked=False, k=item["session_key"]: self._resolve_handoff(k)
+            )
+            row_layout.addWidget(done_btn)
+
+            self.handoff_rows_layout.addWidget(row)
+        self.handoff_frame.setVisible(True)
+
+    def _resolve_handoff(self, session_key: str):
+        """人工处理完毕后清除该会话的静默标记，恢复 AI 应答"""
+        try:
+            from core.session_state import SessionState
+            SessionState().clear_handoff(session_key)
+            try:
+                from service.handoff_notifier import clear_dedup
+                clear_dedup(session_key)
+            except Exception:
+                pass
+            if self._known_handoff_keys:
+                self._known_handoff_keys.discard(session_key)
+            self._refresh_handoff_panel()
+            self.logger.info(f"已清除转人工标记: session_key={session_key}")
+        except Exception as e:
+            self.logger.error(f"清除转人工标记失败: error_type={type(e).__name__}")
 
     def createContentWidget(self):
         """创建内容区域"""

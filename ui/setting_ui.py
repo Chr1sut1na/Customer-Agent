@@ -352,6 +352,85 @@ class BusinessHoursCard(CardWidget):
             self.end_time_picker.setTime(end_time)
 
 
+class HandoffNotifyCard(CardWidget):
+    """转人工飞书提醒配置卡片"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setupUI()
+
+    def setupUI(self):
+        from qfluentwidgets import LineEdit, CheckBox
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(12)
+
+        title_label = StrongBodyLabel("转人工提醒（飞书群机器人）")
+        title_label.setFont(QFont("Microsoft YaHei", 12, QFont.Weight.Bold))
+        layout.addWidget(title_label)
+
+        self.enabled_check = CheckBox("启用飞书群机器人提醒")
+        layout.addWidget(self.enabled_check)
+
+        form_layout = QFormLayout()
+        form_layout.setSpacing(12)
+        form_layout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        form_layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+
+        self.url_input = LineEdit()
+        self.url_input.setPlaceholderText("https://open.feishu.cn/open-apis/bot/v2/hook/xxxx")
+        form_layout.addRow("Webhook 地址:", self.url_input)
+
+        self.secret_input = LineEdit()
+        self.secret_input.setPlaceholderText("机器人开启「签名校验」时填写，否则留空")
+        form_layout.addRow("签名密钥(可选):", self.secret_input)
+        layout.addLayout(form_layout)
+
+        self.test_btn = PushButton("发送测试通知")
+        self.test_btn.setFixedWidth(140)
+        self.test_btn.clicked.connect(self.onTest)
+        layout.addWidget(self.test_btn)
+
+        description_label = CaptionLabel(
+            "买家被转人工（AI 静默）时，向该飞书群推送提醒，同一会话有效期内只提醒一次。\n"
+            "在飞书群「设置 → 群机器人 → 添加自定义机器人」获取 Webhook 地址。"
+        )
+        description_label.setStyleSheet("color: #666; padding: 8px 0;")
+        layout.addWidget(description_label)
+
+    def onTest(self):
+        from service.handoff_notifier import test_notify
+        url = self.url_input.text().strip()
+        if not url:
+            QMessageBox.warning(self, "提示", "请先填写 Webhook 地址")
+            return
+        err = test_notify(url, self.secret_input.text().strip())
+        if err is None:
+            InfoBar.success(title="测试成功", content="测试消息已发送到飞书群",
+                            orient=Qt.Orientation.Horizontal, isClosable=True,
+                            position=InfoBarPosition.TOP, duration=3000, parent=self)
+        else:
+            QMessageBox.warning(self, "测试失败", f"发送失败：{err}")
+
+    def getConfig(self) -> dict:
+        return {
+            "handoff": {
+                "feishu_webhook": {
+                    "enabled": self.enabled_check.isChecked(),
+                    "url": self.url_input.text().strip(),
+                    "secret": self.secret_input.text().strip(),
+                }
+            }
+        }
+
+    def setConfig(self, config: dict):
+        handoff = config.get("handoff", {}) if isinstance(config, dict) else {}
+        webhook = handoff.get("feishu_webhook", {}) if isinstance(handoff, dict) else {}
+        self.enabled_check.setChecked(bool(webhook.get("enabled")))
+        self.url_input.setText(str(webhook.get("url", "") or ""))
+        self.secret_input.setText(str(webhook.get("secret", "") or ""))
+
+
 class SettingUI(QFrame):
     """设置界面"""
 
@@ -461,11 +540,13 @@ class SettingUI(QFrame):
         self.llm_config_card = LLMConfigCard()
         self.prompt_config_card = PromptConfigCard()
         self.business_hours_card = BusinessHoursCard()
+        self.handoff_notify_card = HandoffNotifyCard()
 
         # 添加到布局
         content_layout.addWidget(self.llm_config_card)
         content_layout.addWidget(self.prompt_config_card)
         content_layout.addWidget(self.business_hours_card)
+        content_layout.addWidget(self.handoff_notify_card)
         content_layout.addStretch()
 
         # 设置容器样式
@@ -501,6 +582,13 @@ class SettingUI(QFrame):
                 "business_hours": {
                     "start": config.get("business_hours.start", "08:00"),
                     "end": config.get("business_hours.end", "23:00")
+                },
+                "handoff": {
+                    "feishu_webhook": {
+                        "enabled": config.get("handoff.feishu_webhook.enabled", False),
+                        "url": config.get("handoff.feishu_webhook.url", ""),
+                        "secret": config.get("handoff.feishu_webhook.secret", ""),
+                    }
                 }
             }
 
@@ -538,7 +626,8 @@ class SettingUI(QFrame):
             "prompt": config_data.get("prompt", {
                 "instructions": []
             }),
-            "business_hours": config_data.get("business_hours", {"start": "08:00", "end": "23:00"})
+            "business_hours": config_data.get("business_hours", {"start": "08:00", "end": "23:00"}),
+            "handoff": config_data.get("handoff", {})
         }
 
         # 验证business_hours格式
@@ -559,6 +648,9 @@ class SettingUI(QFrame):
         # 处理业务时间配置
         business_hours_config = validated_config["business_hours"]
         self.business_hours_card.setConfig({"business_hours": business_hours_config})
+
+        # 转人工飞书提醒配置
+        self.handoff_notify_card.setConfig({"handoff": validated_config["handoff"]})
 
     def _confirm_llm_profile(self, llm_config: dict, validation: dict) -> bool:
         if not validation["requires_confirmation"]:
@@ -626,12 +718,14 @@ class SettingUI(QFrame):
                 return
             prompt_config = self.prompt_config_card.getConfig()
             business_config = self.business_hours_card.getConfig()
+            handoff_config = self.handoff_notify_card.getConfig()
 
             # 合并配置为新的结构
             new_config = {
                 "llm": llm_config,
                 "prompt": prompt_config,
                 "business_hours": business_config.get("businessHours", {"start": "08:00", "end": "23:00"}),
+                "handoff": handoff_config.get("handoff", {}),
                 # 保持与旧配置的兼容性
                 "db_path": config.get("db_path") or "./temp/channel_shop.db"
             }

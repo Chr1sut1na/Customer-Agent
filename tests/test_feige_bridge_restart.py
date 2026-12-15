@@ -194,3 +194,75 @@ def test_corrupt_state_is_ignored(bridge):
     bridge._load_state()
     assert bridge._seen == {}
     assert bridge._restored_state is False
+
+
+def test_stale_render_window_keeps_snapshot_and_no_redispatch(bridge):
+    """回归：预热读到滞后的渲染窗口（懒加载未完成）时保留原快照。
+
+    现场（app.log 2026-12-07 14:41:59）：预热只渲染出 4 条买家消息就稳定了，
+    用它覆盖快照后，150ms 后的首个轮询周期渲染完成，diff 把快照尾部之后的
+    旧消息（含历史的"转人工"）当成新消息重派，买家什么都没发就收到了
+    "已为您转接人工客服"。
+    """
+    conv = "不知火アフラ"
+    full = [
+        buyer("在吗"), me("亲在的呀"),
+        buyer("转人工"), me("已为您转接人工客服，请稍候～"),
+    ]
+    bridge._seen[conv] = full
+    bridge._save_state(force=True)
+
+    restored = FeigeBridge()
+    restored.state_path = bridge.state_path
+    restored._prime_settle_seconds = 0.0
+    # 预热时懒加载只渲染到前 2 条（尾部滞后，无新消息）
+    stale = FakePage(
+        [{"title": conv, "unread": 0, "preview": ""}],
+        {conv: full[:2]},
+    )
+    restored._prime_seen(stale)
+
+    assert _contents(_drain(restored)) == []   # 无派发
+    assert restored._seen[conv] == full        # 快照未被削短
+
+    # 渲染完成后的首个轮询周期：完整窗口对完整快照，旧消息不重派
+    complete = FakePage(
+        [{"title": conv, "unread": 0, "preview": ""}],
+        {conv: full},
+    )
+    restored._read_and_emit(complete, conv)
+    assert _contents(_drain(restored)) == []
+
+    # 买家真正发来新消息时仍要照常派发
+    fresh = FakePage(
+        [{"title": conv, "unread": 1, "preview": "有货吗"}],
+        {conv: full + [buyer("有货吗")]},
+    )
+    restored._read_and_emit(fresh, conv)
+    assert _contents(_drain(restored)) == ["有货吗"]
+
+
+def test_midrun_window_regression_keeps_snapshot(bridge):
+    """回归：运行中渲染窗口回退（滚动/懒加载）不得削短快照。
+
+    若用滞后窗口覆盖快照，切回底部时尾部旧消息会被 diff 当成新消息，
+    触发关键词处理器误转人工。
+    """
+    conv = "买家A"
+    full = [buyer("在吗"), me("在的"), buyer("转人工"), me("已转接")]
+    bridge._seen[conv] = full
+
+    scrolled = FakePage(
+        [{"title": conv, "unread": 0, "preview": ""}],
+        {conv: full[:2]},
+    )
+    bridge._read_and_emit(scrolled, conv)
+    assert bridge._seen[conv] == full          # 快照未被覆盖
+    assert _contents(_drain(bridge)) == []     # 不派发
+
+    back = FakePage(
+        [{"title": conv, "unread": 0, "preview": ""}],
+        {conv: full},
+    )
+    bridge._read_and_emit(back, conv)
+    assert _contents(_drain(bridge)) == []     # 回底后旧消息不重派

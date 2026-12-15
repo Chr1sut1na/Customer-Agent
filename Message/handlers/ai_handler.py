@@ -4,11 +4,18 @@ AI回复处理器
 """
 
 import asyncio
+import re
 from typing import Dict, Any, Optional
 from bridge.context import Context, ContextType
 from .base import BaseHandler
 from .preprocessor import MessagePreprocessor
 from Agent.bot import Bot
+
+# 声称"已转接/登记人工"的话术模式（发送前幻觉校验用）
+_HANDOFF_CLAIM_RE = re.compile(
+    r"转接人工|人工转接|登记.{0,4}人工|转.{0,4}人工|安排.{0,4}人工"
+    r"|人工(客服|专员).{0,8}(跟进|接管|处理|联系)"
+)
 
 
 class AIReplyHandler(BaseHandler):
@@ -57,6 +64,12 @@ class AIReplyHandler(BaseHandler):
     async def handle(self, context: Context, metadata: Dict[str, Any]) -> bool:
         """处理AI回复"""
         try:
+            # 0. 人工接管静默：会话已标记转人工时 AI 不抢话
+            #（历史缺陷：mark_handoff 只写不读，静默形同虚设）
+            if self._is_handoff_silent(context):
+                self.logger.debug("会话处于人工接管静默期，跳过AI应答")
+                return True
+
             # 1. 预处理消息
             processed_content = self.preprocessor.process(context.content, context.type)
 
@@ -64,6 +77,15 @@ class AIReplyHandler(BaseHandler):
             reply = await self._get_ai_reply(processed_content, context)
             if not reply:
                 self.logger.warning("AI回复生成失败，使用备用回复")
+                return await self._handle_fallback(context, metadata)
+
+            # 2.5 幻觉护栏：真实转人工必然已打标记（关键词路径/工具路径都会
+            # mark_handoff）；若回复声称人工处理但会话无标记，说明是 LLM
+            # 续写历史话术的幻觉，拦截并改用备用回复。
+            if _HANDOFF_CLAIM_RE.search(reply) and not self._is_handoff_silent(context):
+                self.logger.warning(
+                    f"拦截幻觉转人工话术（会话未标记人工）: reply={reply[:40]}"
+                )
                 return await self._handle_fallback(context, metadata)
 
             # 3. 发送回复
@@ -81,6 +103,24 @@ class AIReplyHandler(BaseHandler):
                 f"AI回复处理失败: error_type={type(e).__name__}"
             )
             return await self._handle_fallback(context, metadata)
+
+    def _is_handoff_silent(self, context: Context) -> bool:
+        """会话是否处于转人工静默期（与标记端同 key：channel|shop_id|from_uid）"""
+        try:
+            if context.channel_type is None:
+                return False
+            kwargs = context.kwargs
+            shop_id = getattr(kwargs, 'shop_id', None) or (kwargs.get('shop_id') if isinstance(kwargs, dict) else None)
+            from_uid = getattr(kwargs, 'from_uid', None) or (kwargs.get('from_uid') if isinstance(kwargs, dict) else None)
+            if not shop_id or not from_uid:
+                return False
+            from bridge.context import make_handoff_key
+            from core.session_state import SessionState
+            return SessionState().is_handoff(
+                make_handoff_key(context.channel_type, str(shop_id), str(from_uid))
+            )
+        except Exception:
+            return False
 
     async def _get_ai_reply(self, query: str, context: Context) -> Optional[str]:
         """获取AI回复"""

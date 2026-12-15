@@ -56,6 +56,25 @@ class SessionState:
         with self._data_lock:
             self._handoffs[session_key] = expiry
         self._persist_marker(session_key, expiry)
+        self._notify_human(session_key, ttl_seconds)
+
+    def _notify_human(self, session_key: str, ttl_seconds: int) -> None:
+        """推送"待人工处理"提醒（飞书群机器人，配置未启用则跳过）。
+
+        延迟导入并吞掉一切异常：通知失败绝不影响标记本身。
+        """
+        try:
+            from service.handoff_notifier import notify_handoff
+            parts = session_key.split("|", 2)
+            notify_handoff(
+                session_key,
+                parts[0] if len(parts) >= 1 else "",
+                parts[1] if len(parts) >= 2 else "",
+                parts[2] if len(parts) >= 3 else "",
+                ttl_seconds,
+            )
+        except Exception as e:
+            self._logger.warning(f"转人工提醒推送失败: error_type={type(e).__name__}")
 
     def is_handoff(self, session_key: str) -> bool:
         """判断会话是否处于转人工有效期内，过期自动清除"""
@@ -90,6 +109,45 @@ class SessionState:
         with self._data_lock:
             self._handoffs.pop(session_key, None)
         self._delete_marker(session_key)
+
+    def active_handoffs(self) -> list:
+        """列出当前所有未过期的转人工标记，供界面提醒使用。
+
+        合并内存缓存与数据库记录（覆盖其他线程/重启前写入的标记），
+        自动剔除已过期项。返回按过期时间倒序的 dict 列表：
+        [{session_key, channel, shop_id, uid, expiry, remaining_seconds}]
+        """
+        now = time.time()
+        merged = dict(self._handoffs)
+        for key, expiry in self._load_all_markers().items():
+            merged.setdefault(key, expiry)
+
+        active = []
+        expired_keys = []
+        for key, expiry in merged.items():
+            if now > expiry:
+                expired_keys.append(key)
+                continue
+            parts = key.split("|", 2)
+            channel = parts[0] if len(parts) >= 1 else ""
+            shop_id = parts[1] if len(parts) >= 2 else ""
+            uid = parts[2] if len(parts) >= 3 else ""
+            active.append({
+                "session_key": key,
+                "channel": channel,
+                "shop_id": shop_id,
+                "uid": uid,
+                "expiry": expiry,
+                "remaining_seconds": int(expiry - now),
+            })
+
+        for key in expired_keys:
+            with self._data_lock:
+                self._handoffs.pop(key, None)
+            self._delete_marker(key)
+
+        active.sort(key=lambda item: item["expiry"], reverse=True)
+        return active
 
     # ==================== 数据库持久化辅助方法 ====================
 
@@ -139,6 +197,19 @@ class SessionState:
                 f"error_type={type(e).__name__}"
             )
             return None
+
+    def _load_all_markers(self) -> dict:
+        """从数据库读取全部转人工标记 {session_key: expiry}，失败返回空 dict"""
+        try:
+            from database.models import HandoffMarker
+            db = self._get_db()
+            with self._db_lock:
+                with db.session_scope() as session:
+                    rows = session.query(HandoffMarker).all()
+                    return {row.session_key: float(row.expiry) for row in rows}
+        except Exception as e:
+            self._logger.warning(f"读取全部转人工标记失败: error_type={type(e).__name__}")
+            return {}
 
     def _delete_marker(self, session_key: str) -> None:
         """删除数据库中的转人工标记（失败仅记录日志）"""
